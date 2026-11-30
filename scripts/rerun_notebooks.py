@@ -56,7 +56,10 @@ MODEL_PACKAGES = frozenset({"tabpfn", "tabpfn-client", "tabpfn-extensions"})
 
 # Cookbooks that compare model versions on purpose. Their outputs must stay as
 # recorded, so they are excluded from the default run.
-COMPARISON_SLUGS = frozenset({"tabpfn_35_vs_baselines", "zomato_model_comparison"})
+COMPARISON_SLUGS = frozenset({
+    "tabpfn_35_vs_baselines", "tabpfn_4_vs_baselines",
+    "zomato_model_comparison", "grouped_data_model_comparison",
+})
 
 # Packages the in-kernel executor needs on top of the notebook's own. Colab
 # ships ipywidgets, so tqdm and friends expect it. Nothing else is added on
