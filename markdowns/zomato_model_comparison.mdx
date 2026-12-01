@@ -1,7 +1,7 @@
 ---
-title: Predict Restaurant Ratings with TabPFN 3.5
-description: Compare TabPFN 3.5 and TabPFN 3 with and without thinking, plus default
-  and tuned XGBoost with TF-IDF on Zomato text and tabular data.
+title: Predict Restaurant Ratings with TabPFN-4
+description: Compare TabPFN-4 and TabPFN 3.5, plus default and tuned XGBoost with
+  TF-IDF, on Zomato text and tabular data.
 icon: utensils
 cookbookTags:
 - benchmark
@@ -32,7 +32,7 @@ colab_url: https://colab.research.google.com/github/PriorLabs/tabpfn-cookbook/bl
 {/* cookbook-colab:end process_markdown.py */}
 </div>
 {/* cookbook-meta:end process_markdown.py */}
-Restaurant listings combine structured fields, such as votes and location, with free text, such as customer reviews. In this cookbook, we predict Zomato ratings with TabPFN 3.5 and TabPFN 3, each with and without thinking mode, and default and tuned XGBoost.
+Restaurant listings combine structured fields, such as votes and location, with free text, such as customer reviews. In this cookbook, we predict Zomato ratings with TabPFN-4, TabPFN 3.5 with and without thinking mode, and default and tuned XGBoost.
 
 We use all 41,665 rated listings, with the same source columns and data splits for every model. TabPFN accepts the text directly. For XGBoost, we turn text into TF-IDF features and tune hyperparameters for five minutes on a separate validation set.
 
@@ -41,7 +41,7 @@ We use all 41,665 rated listings, with the same source columns and data splits f
 TabPFN runs through the API. In Colab, add `TABPFN_TOKEN` to your secrets using the key icon. Locally, set the `TABPFN_TOKEN` environment variable or use the client’s existing authentication.
 
 ```python
-%pip install -q tabpfn-client "xgboost==2.1.4" "optuna==4.9.0" "scikit-learn==1.6.1" "pandas==2.3.3" "matplotlib==3.10.1"
+%pip install -q tabpfn-client==0.11.2 "xgboost==2.1.4" "optuna==4.9.0" "scikit-learn==1.6.1" "pandas==2.3.3" "matplotlib==3.10.1"
 ```
 
 ```python
@@ -207,11 +207,11 @@ def record(name, prediction):
     })
 ```
 
-## Fit both TabPFN versions, with and without Thinking
+## Fit TabPFN-4 and TabPFN 3.5
 
 Pass the prepared columns, including the text fields, directly to the client. For TabPFN, keep the first 1,000 characters of each review; all other fields remain unchanged. XGBoost uses the full reviews. Every configuration uses all training plus validation rows and eight ensemble members. The API handles text processing.
 
-Thinking spends additional compute during fitting to optimize prediction quality. Use high effort and RMSE as the objective for both versions; the test set remains untouched during fitting. The standard configurations use no hyperparameter tuning.
+Thinking spends additional compute during fitting to optimize prediction quality. We run it on TabPFN 3.5 with high effort and RMSE as the objective; the test set remains untouched during fitting. The standard configurations use no hyperparameter tuning.
 
 ```python
 X_train_valid_tabpfn = X_train_valid.assign(
@@ -222,27 +222,26 @@ X_test_tabpfn = X_test.assign(
 )
 
 common = dict(n_estimators=8, random_state=SEED)
-for version_name, version in [("TabPFN 3", ModelVersion.V3),
-                              ("TabPFN 3.5", ModelVersion.V3_5)]:
-    for thinking in [False, True]:
-        name = f"{version_name} ({'thinking' if thinking else 'no thinking'})"
-        options = dict(common)
-        if thinking:
-            options.update(thinking_effort="high", thinking_metric="rmse")
-        model = TabPFNRegressor.create_default_for_version(version, **options)
-        model.fit(X_train_valid_tabpfn, y_train_valid)
-        prediction = model.predict(X_test_tabpfn)
-        record(name, prediction)
-        print(f"{name}: R²={results[-1]['R² ↑']:.4f}")
-        del model
-        _ = gc.collect()
+configurations = [
+    ("TabPFN-4 (no thinking)", ModelVersion.V4, {}),
+    ("TabPFN 3.5 (no thinking)", ModelVersion.V3_5, {}),
+    ("TabPFN 3.5 (thinking)", ModelVersion.V3_5,
+     dict(thinking_effort="high", thinking_metric="rmse")),
+]
+for name, version, extra in configurations:
+    model = TabPFNRegressor.create_default_for_version(version, **common, **extra)
+    model.fit(X_train_valid_tabpfn, y_train_valid)
+    prediction = model.predict(X_test_tabpfn)
+    record(name, prediction)
+    print(f"{name}: R²={results[-1]['R² ↑']:.4f}")
+    del model
+    _ = gc.collect()
 ```
 
 ```console
-TabPFN 3 (no thinking): R²=0.9798
-TabPFN 3 (thinking): R²=0.9819
-TabPFN 3.5 (no thinking): R²=0.9833
-TabPFN 3.5 (thinking): R²=0.9836
+TabPFN-4 (no thinking): R²=0.9845
+TabPFN 3.5 (no thinking): R²=0.9828
+TabPFN 3.5 (thinking): R²=0.9855
 ```
 
 ## Give XGBoost text features
@@ -284,7 +283,7 @@ print(f"XGBoost features: {X_train_xgb.shape[1]:,}; preprocessing: {preprocess_s
 ```
 
 ```console
-XGBoost features: 48,839; preprocessing: 53.7s
+XGBoost features: 48,839; preprocessing: 77.4s
 ```
 
 Here are the first three training text fields beside six TF-IDF columns with the largest combined weights in these rows. Column names show the word or phrase; a zero means it is absent. The full model input also contains the other TF-IDF columns, one-hot categories, and numeric fields.
@@ -367,8 +366,8 @@ print(best_params)
 ```
 
 ```console
-Search: 301.0s; trials: 1
-{'max_depth': 5, 'learning_rate': 0.2536999076681772, 'min_child_weight': 29.10635913133069, 'subsample': 0.8394633936788146, 'colsample_bytree': 0.6624074561769746, 'reg_alpha': 2.5348407664333426e-07, 'reg_lambda': 0.0019517224641449498, 'n_estimators': 257}
+Search: 301.7s; trials: 1
+{'max_depth': 5, 'learning_rate': 0.2536999076681771, 'min_child_weight': 29.10635913133069, 'subsample': 0.8394633936788146, 'colsample_bytree': 0.6624074561769746, 'reg_alpha': 2.5348407664333426e-07, 'reg_lambda': 0.0019517224641449498, 'n_estimators': 111}
 ```
 
 ## Fit default and tuned XGBoost
@@ -395,19 +394,19 @@ _ = gc.collect()
 ```
 
 ```console
-Default XGBoost test R²: 0.8619
-XGBoost test R²: 0.8646
+Default XGBoost test R²: 0.8610
+XGBoost test R²: 0.8154
 ```
 
 ## Compare on the untouched test set
 
-Higher R² and lower RMSE or MAE indicate better predictions. RMSE and MAE are measured in rating points. All four TabPFN configurations and both XGBoost baselines use the same 37,498 fitting rows and 4,167 test rows. XGBoost learns from TF-IDF text features, while TabPFN processes raw text through the API.
+Higher R² and lower RMSE or MAE indicate better predictions. RMSE and MAE are measured in rating points. All three TabPFN configurations and both XGBoost baselines use the same 37,498 fitting rows and 4,167 test rows. XGBoost learns from TF-IDF text features, while TabPFN processes raw text through the API.
 
 This is one fixed split from [MulTaBench](https://github.com/alanarazi7/MulTaBench), with different preprocessing and evaluation from its five-fold leaderboard. Treat the scores as a worked example, not a significance claim.
 
 ```python
 model_order = [
-    "TabPFN 3 (no thinking)", "TabPFN 3 (thinking)",
+    "TabPFN-4 (no thinking)",
     "TabPFN 3.5 (no thinking)", "TabPFN 3.5 (thinking)",
     "XGBoost + TF-IDF (default)", "XGBoost + TF-IDF (5-min tuning)",
 ]
@@ -416,7 +415,7 @@ scores = (pd.DataFrame(results).set_index("Model").reindex(model_order)
 display(scores.round(4))
 
 fig, ax = plt.subplots(figsize=(9, 5))
-colors = dict(zip(model_order, ["#94a3b8", "#475569", "#86bcb1", "#21806d", "#f3ce94", "#e0a14a"]))
+colors = dict(zip(model_order, ["#303f9f", "#86bcb1", "#21806d", "#f3ce94", "#e0a14a"]))
 bars = ax.barh(scores.index, scores["RMSE ↓"], color=[colors[name] for name in scores.index])
 assert np.isfinite(scores.to_numpy()).all(), "Every model must have measured scores."
 ax.bar_label(bars, labels=[f"{value:.4f}" for value in scores["RMSE ↓"]], padding=5)
@@ -432,14 +431,13 @@ plt.show()
 ```console
                                    R² ↑  RMSE ↓   MAE ↓
 Model
-TabPFN 3.5 (thinking)            0.9836  0.0566  0.0155
-TabPFN 3.5 (no thinking)         0.9833  0.0571  0.0161
-TabPFN 3 (thinking)              0.9819  0.0595  0.0205
-TabPFN 3 (no thinking)           0.9798  0.0628  0.0183
-XGBoost + TF-IDF (5-min tuning)  0.8646  0.1626  0.1130
-XGBoost + TF-IDF (default)       0.8619  0.1642  0.1180
+TabPFN 3.5 (thinking)            0.9855  0.0533  0.0149
+TabPFN-4 (no thinking)           0.9845  0.0550  0.0156
+TabPFN 3.5 (no thinking)         0.9828  0.0579  0.0165
+XGBoost + TF-IDF (default)       0.8610  0.1647  0.1190
+XGBoost + TF-IDF (5-min tuning)  0.8154  0.1898  0.1344
 ```
 
 ![Compare on the untouched test set](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/zomato_model_comparison/plot-01.png)
 
-TabPFN 3.5 reduces test RMSE from 0.0628 to 0.0571 rating points compared with TabPFN 3 in standard mode. Thinking improves RMSE for both versions: to 0.0595 for TabPFN 3 and 0.0566 for TabPFN 3.5. Tuned XGBoost reaches 0.1626. These scores describe this listing-level task, where restaurants can recur and reviews contain individual rating scores.
+TabPFN-4 reduces test RMSE from 0.0579 to 0.0550 rating points compared with TabPFN 3.5 in standard mode, without thinking or any tuning. TabPFN 3.5 with thinking reaches 0.0533. Default XGBoost reaches 0.1647. The tuned XGBoost scores 0.1898, worse than its defaults, because the five-minute search completed only one trial on the machine this notebook ran on; on faster hardware the search covers more settings. These scores describe this listing-level task, where restaurants can recur and reviews contain individual rating scores.

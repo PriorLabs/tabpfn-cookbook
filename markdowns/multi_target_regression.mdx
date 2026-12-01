@@ -50,7 +50,7 @@ We first build intuition on a small toy example. Then we compare the three metho
 Install the TabPFN client and the usual scientific Python stack. TabPFN runs on Prior Labs' servers through the API.
 
 ```python
-%pip install -q --upgrade tabpfn-client==0.7.1 scikit-learn==1.9.0 scipy==1.18.1 pandas==2.3.3 numpy==2.5.4 matplotlib==3.11.2
+%pip install -q --upgrade tabpfn-client==0.11.2 scikit-learn==1.9.0 scipy==1.18.1 pandas==2.3.3 numpy==2.5.4 matplotlib==3.11.2
 ```
 
 ```python
@@ -83,7 +83,7 @@ plt.rcParams.update({
 
 
 def new_model():
-    return TabPFNRegressor.create_default_for_version(ModelVersion.V3_5)
+    return TabPFNRegressor.create_default_for_version(ModelVersion.V4)
 ```
 
 ## A toy example: plants in the sun
@@ -331,13 +331,13 @@ display(pd.DataFrame({
 ```
 
 ```console
-Correlation learned by the copula: 0.83 (true value: 0.85)
+Correlation learned by the copula: 0.84 (true value: 0.85)
                 Height percentile  Height z  Width percentile  Width z
 Training plant
-0                            0.36     -0.37              0.27    -0.63
-1                            0.48     -0.04              0.25    -0.68
-2                            0.10     -1.31              0.36    -0.37
-3                            0.23     -0.73              0.38    -0.30
+0                            0.33     -0.43              0.25    -0.66
+1                            0.49     -0.02              0.23    -0.74
+2                            0.12     -1.19              0.34    -0.41
+3                            0.20     -0.84              0.34    -0.42
 4                            1.00      2.58              1.00     2.58
 ```
 
@@ -562,8 +562,8 @@ plt.show()
 ```console
 Method            Independent  Chained  Copula
 Dataset
-Weather (Ankara)        0.449    0.444   0.445
-Skin lesions            0.675    0.648   0.653
+Weather (Ankara)        0.446    0.443   0.443
+Skin lesions            0.671    0.649   0.653
 ```
 
 ![Results](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/multi_target_regression/plot-04.png)
@@ -584,14 +584,14 @@ for name in datasets:
 ```console
                   CRPS Min_temperature  CRPS Max_temperature  CRPS Dewpoint
 Weather (Ankara)
-Independent                      0.220                 0.207          0.253
-Chained                          0.220                 0.208          0.253
-Copula                           0.221                 0.207          0.254
+Independent                      0.222                 0.202          0.252
+Chained                          0.223                 0.204          0.254
+Copula                           0.223                 0.202          0.252
               CRPS diameter_1  CRPS diameter_2
 Skin lesions
-Independent             0.423            0.457
-Chained                 0.423            0.452
-Copula                  0.424            0.457
+Independent             0.424            0.457
+Chained                 0.423            0.453
+Copula                  0.425            0.457
 ```
 
 Target by target, the three methods are almost identical. So the energy score gain above does **not** come from better individual predictions: it comes from getting the link between the targets right. The only visible marginal difference is the chained method's small gain on the second diameter, which it predicts from the drawn first diameter.

@@ -39,14 +39,14 @@ XGBoost is a commonly-used model for tabular data, so the natural question is ho
 *Installing the TabPFN client and XGBoost.*
 
 ```python
-!pip install tabpfn-client xgboost scikit-learn
+!pip install tabpfn-client==0.11.2 xgboost scikit-learn openml
 ```
 
 ## Imports and Data
 
 *Loading the dataset from OpenML and creating a stratified train/test split.*
 
-We fetch the German Credit dataset directly from OpenML and split it with stratification so the class balance is preserved in both halves. A single `results` list accumulates each model's score and timing for the final comparison.
+We fetch the German Credit dataset directly from OpenML with the `openml` package and split it with stratification so the class balance is preserved in both halves. A single `results` list accumulates each model's score and timing for the final comparison.
 
 ```python
 import time
@@ -56,12 +56,14 @@ import pandas as pd
 import xgboost as xgb
 
 from google.colab import userdata
-from sklearn.datasets import fetch_openml
+import openml
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import train_test_split
 from tabpfn_client import TabPFNClassifier
+from tabpfn_client.api_models import ModelVersion
 
-X, y = fetch_openml(data_id=46562, as_frame=True, return_X_y=True)
+dataset = openml.datasets.get_dataset(46562, download_data=True)
+X, y, _, _ = dataset.get_data(target=dataset.default_target_attribute)
 
 X_train, X_test, y_train, y_test = train_test_split(
     X, y, test_size=0.2, stratify=y, random_state=42
@@ -85,10 +87,10 @@ set_access_token(userdata.get('TABPFN_TOKEN'))
 
 *No configuration, no tuning, just fit and predict.*
 
-We fit `TabPFNClassifier` from the hosted client with its defaults and time both the fit and the prediction. Because the model runs on Prior Labs' servers, these timings include the round-trip to upload the data and return predictions. The ROC AUC and timings go straight into the results table.
+We fit TabPFN 3.5 from the hosted client with its default settings, pinned with `create_default_for_version` so the numbers stay reproducible after future releases, and time both the fit and the prediction. Because the model runs on Prior Labs' servers, these timings include the round-trip to upload the data and return predictions. The ROC AUC and timings go straight into the results table.
 
 ```python
-tabpfn = TabPFNClassifier()
+tabpfn = TabPFNClassifier.create_default_for_version(ModelVersion.V3_5)
 t0 = time.perf_counter()
 tabpfn.fit(X_train, y_train)
 fit_tabpfn = time.perf_counter() - t0
@@ -188,8 +190,8 @@ print(pd.DataFrame(results).to_string(index=False))
 ```
 
 ```console
-                          Model ROC-AUC Fit time Predict time                                          Notes
-   TabPFN 3.5 (client, default)  0.8246    4.20s        1.16s                                     hosted API
-    XGBoost (sensible defaults)  0.8099    0.14s        0.00s                               n_estimators=100
-XGBoost (CV-tuned n_estimators)  0.8018    1.07s        0.00s 5-fold CV with early stopping, best_rounds=141
+                          Model ROC-AUC Fit time Predict time                                         Notes
+   TabPFN 3.5 (client, default)  0.8244    1.13s        0.75s                                    hosted API
+    XGBoost (sensible defaults)  0.8200    0.19s        0.00s                              n_estimators=100
+XGBoost (CV-tuned n_estimators)  0.8164    0.78s        0.00s 5-fold CV with early stopping, best_rounds=39
 ```

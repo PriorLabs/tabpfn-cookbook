@@ -1,6 +1,6 @@
 ---
 title: When agents should use Jev vs. TabPFN?
-description: Compare Jev's fraud predictions with TabPFN-3.5-Plus.
+description: Compare Jev's fraud predictions with TabPFN-4.
 icon: table
 cookbookTags:
 - agentic
@@ -41,7 +41,7 @@ Both models use the max of the available context window & all results use the sa
 Run this notebook top to bottom. It downloads the data and runs both APIs; no local data or saved predictions are required. Enter your API keys at the prompts, or set `TABPFN_API_KEY` and `JEV_API_KEY`. You can get a TabPFN key at [platform.priorlabs.ai](https://platform.priorlabs.ai).
 
 ```python
-%pip install -q tabpfn-client==0.5.3 pandas==2.3.3 numpy==2.4.6 scikit-learn==1.6.1 matplotlib==3.10.9 httpx==0.28.1 "kagglehub[pandas-datasets]==0.3.13"
+%pip install -q tabpfn-client==0.11.2 pandas==2.3.3 numpy==2.4.6 scikit-learn==1.6.1 matplotlib==3.10.9 httpx==0.28.1 "kagglehub[pandas-datasets]==0.3.13"
 ```
 
 ```python
@@ -73,7 +73,7 @@ jev_key = os.getenv("JEV_API_KEY")
 set_access_token(tabpfn_key or getpass("TabPFN API key: "))
 jev_key = jev_key or getpass("Jev API key: ")
 
-colors = {"TabPFN Plus": "#101075", "Jev": "#78869B"}
+colors = {"TabPFN-4": "#101075", "Jev": "#78869B"}
 plt.rcParams.update({
     "figure.facecolor": "white",
     "axes.spines.top": False,
@@ -117,7 +117,9 @@ print(f"Excluded {matches_test.sum()} training postings matching test features."
 ```
 
 ```console
-Warning: Looks like you're using an outdated `kagglehub` version (installed: 0.3.13), please consider upgrading to the latest version (1.0.2).
+Warning: Looks like you're using an outdated `kagglehub` version (installed: 0.3.13), please consider upgrading to the latest version (1.0.3).
+Downloading from https://www.kaggle.com/api/v1/datasets/download/shivamb/real-or-fake-fake-jobposting-prediction?dataset_version_number=1&file_name=fake_job_postings.csv...
+Extracting zip of fake_job_postings.csv...
 Available training pool: 17,567 rows
 Test: 300 rows, 15 fraud cases
 Excluded 13 training postings matching test features.
@@ -170,7 +172,7 @@ def plot_metric_comparison(results, title):
         ax.grid(axis="y", color="#EEF0F4")
     fig.suptitle(
         title,
-        color=colors["TabPFN Plus"], fontsize=13, fontweight="bold",
+        color=colors["TabPFN-4"], fontsize=13, fontweight="bold",
     )
     plt.show()
 
@@ -340,6 +342,10 @@ jobs_jev = np.array(jobs_jev)
 print(f"Jev returned {len(jobs_jev)} predictions.")
 ```
 
+```console
+Jev returned 300 predictions.
+```
+
 ```python
 jev_scores = evaluate(y_test, jobs_jev)
 display(pd.DataFrame([{"Model": "Jev", "Training rows": 44, **jev_scores}]).round(4))
@@ -347,19 +353,19 @@ plot_ranking(y_test, {"Jev": jobs_jev})
 ```
 
 ```console
-  Model  Training rows  ROC AUC   Brier
-0   Jev             44   0.8883  0.1006
+  Model  Training rows  ROC AUC  Brier
+0   Jev             44   0.8857  0.101
 ```
 
 ![1. Jev](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/tabpfn-vs-jev/plot-01.png)
 
-Jev reaches **ROC AUC 0.8883** from 44 examples. It ranks fraud above legitimate postings better than random. Its Brier score is 0.101; the calibration plots below check whether its probability values match the observed fraud rates.
+Jev reaches **ROC AUC 0.8857** from 44 examples. It ranks fraud above legitimate postings better than random. Its Brier score is 0.101; the calibration plots below check whether its probability values match the observed fraud rates.
 
-## 2. TabPFN-3.5-Plus
+## 2. TabPFN-4
 
-The context size limit leaves most examples unused by Jev. TabPFN can use **all 17567 eligible training rows** here and predict on the same 300 test samples. It could go even higher - to 1M rows - but we just didn't have that much data here.
+The context size limit leaves most examples unused by Jev. TabPFN can use **all 17567 eligible training rows** here and predict on the same 300 test samples. It could go even higher - to 10M rows - but we just didn't have that much data here.
 
-We use [TabPFN-3.5-Plus](https://docs.priorlabs.ai/models/selecting-model-version) with eight estimators and seed 42. We do not do anything extra - the data representation is same as for Jev.
+We use [TabPFN-4](https://docs.priorlabs.ai/models/selecting-model-version) with eight estimators and seed 42. We do not do anything extra - the data representation is same as for Jev.
 
 ```python
 X_full = X_train_pool
@@ -367,7 +373,7 @@ y_full = y.loc[X_full.index]
 print(f"TabPFN full data: {len(X_full):,} training rows, {y_full.sum()} fraud cases")
 
 full_model = TabPFNClassifier.create_default_for_version(
-    "v3.5", n_estimators=8, random_state=RANDOM_STATE,
+    "v4", n_estimators=8, random_state=RANDOM_STATE,
 )
 full_model.fit(X_full, y_full)
 full_probabilities = full_model.predict_proba(X_test)[:, list(full_model.classes_).index(1)]
@@ -381,29 +387,29 @@ TabPFN full data: 17,567 training rows, 851 fraud cases
 full_scores = evaluate(y_test, full_probabilities)
 full_results = pd.DataFrame([
     {"Model": "Jev", "Training rows": len(X_jev), **jev_scores},
-    {"Model": "TabPFN Plus", "Training rows": len(X_full), **full_scores},
+    {"Model": "TabPFN-4", "Training rows": len(X_full), **full_scores},
 ]).set_index("Model")
 display(full_results.round(4))
 
 plot_metric_comparison(
     full_results,
-    f"Jev: 44 examples · TabPFN Plus: {len(X_full):,} examples · same 300 test postings",
+    f"Jev: 44 examples · TabPFN-4: {len(X_full):,} examples · same 300 test postings",
 )
-plot_ranking(y_test, {"Jev": jobs_jev, "TabPFN Plus": full_probabilities})
+plot_ranking(y_test, {"Jev": jobs_jev, "TabPFN-4": full_probabilities})
 ```
 
 ```console
-             Training rows  ROC AUC   Brier
+          Training rows  ROC AUC   Brier
 Model
-Jev                     44   0.8883  0.1006
-TabPFN Plus          17567   0.9995  0.0074
+Jev                  44   0.8857  0.1010
+TabPFN-4          17567   1.0000  0.0041
 ```
 
-![2. TabPFN-3.5-Plus](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/tabpfn-vs-jev/plot-02.png)
+![2. TabPFN-4](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/tabpfn-vs-jev/plot-02.png)
 
-![2. TabPFN-3.5-Plus](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/tabpfn-vs-jev/plot-03.png)
+![2. TabPFN-4](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/tabpfn-vs-jev/plot-03.png)
 
-With all available training data, TabPFN reaches **ROC AUC 0.9995**, compared with 0.8883 for Jev. Brier is 0.007 versus 0.101; lower means smaller probability errors across the test postings.
+With all available training data, TabPFN-4 reaches **ROC AUC 1.0000**, a perfect ranking of the 300 test postings, compared with 0.8857 for Jev. Brier is 0.004 versus 0.101; lower means smaller probability errors across the test postings.
 
 ## 3. What if you don't have so much data?
 
@@ -421,7 +427,7 @@ print(f"Training: {len(X_jev)} original + {len(extra)} additional rows; "
       f"{y.loc[X_small.index].sum()} fraud cases.")
 
 model = TabPFNClassifier.create_default_for_version(
-    "v3.5", n_estimators=8, random_state=RANDOM_STATE,
+    "v4", n_estimators=8, random_state=RANDOM_STATE,
 )
 model.fit(X_small, y.loc[X_small.index])
 small_probabilities = model.predict_proba(X_test)[:, list(model.classes_).index(1)]
@@ -429,32 +435,32 @@ small_probabilities = model.predict_proba(X_test)[:, list(model.classes_).index(
 small_scores = evaluate(y_test, small_probabilities)
 small_results = pd.DataFrame([
     {"Model": "Jev", "Training rows": len(X_jev), **jev_scores},
-    {"Model": "TabPFN Plus", "Training rows": len(X_small), **small_scores},
+    {"Model": "TabPFN-4", "Training rows": len(X_small), **small_scores},
 ]).set_index("Model")
 display(small_results.round(4))
 ```
 
 ```console
 Training: 44 original + 356 additional rows; 29 fraud cases.
-             Training rows  ROC AUC   Brier
+          Training rows  ROC AUC   Brier
 Model
-Jev                     44   0.8883  0.1006
-TabPFN Plus            400   0.9485  0.0262
+Jev                  44   0.8857  0.1010
+TabPFN-4            400   0.9750  0.0189
 ```
 
 ```python
 plot_metric_comparison(
     small_results,
-    "Jev: 44 examples · TabPFN Plus: 400 examples · same 300 test postings",
+    "Jev: 44 examples · TabPFN-4: 400 examples · same 300 test postings",
 )
-plot_ranking(y_test, {"Jev": jobs_jev, "TabPFN Plus": small_probabilities})
+plot_ranking(y_test, {"Jev": jobs_jev, "TabPFN-4": small_probabilities})
 ```
 
 ![3. What if you don't have so much data?](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/tabpfn-vs-jev/plot-04.png)
 
 ![3. What if you don't have so much data?](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/tabpfn-vs-jev/plot-05.png)
 
-With **400 training rows**, TabPFN reaches **ROC AUC 0.9485**, versus 0.8883 for Jev with 44 examples. Brier is 0.026 versus 0.101; lower means smaller probability errors.
+With **400 training rows**, TabPFN-4 reaches **ROC AUC 0.9750**, versus 0.8857 for Jev with 44 examples. Brier is 0.019 versus 0.101; lower means smaller probability errors.
 
 ## 4. Can you trust Jev's probabilities?
 
@@ -465,25 +471,25 @@ Points below the diagonal mean the model overestimates risk; points above it mea
 ```python
 calibration_predictions = {
     "Jev · 44 rows": jobs_jev,
-    "TabPFN Plus · 400 rows": small_probabilities,
-    f"TabPFN Plus · {len(X_full):,} rows": full_probabilities,
+    "TabPFN-4 · 400 rows": small_probabilities,
+    f"TabPFN-4 · {len(X_full):,} rows": full_probabilities,
 }
 show_calibration(y_test, calibration_predictions)
 ```
 
 ```console
-                          Mean predicted risk Observed fraud rate  Brier
+                       Mean predicted risk Observed fraud rate  Brier
 Model
-Jev · 44 rows                           27.5%                5.0%  0.101
-TabPFN Plus · 400 rows                   4.8%                5.0%  0.026
-TabPFN Plus · 17,567 rows                4.4%                5.0%  0.007
+Jev · 44 rows                        27.6%                5.0%  0.101
+TabPFN-4 · 400 rows                   5.9%                5.0%  0.019
+TabPFN-4 · 17,567 rows                4.5%                5.0%  0.004
 ```
 
 ![4. Can you trust Jev's probabilities?](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/tabpfn-vs-jev/plot-06.png)
 
-**As we can see, Jev systematically overestimates risk** - mean predicted risk is 27.5%, while 5.0% of postings are fraudulent. Among the 21 postings it assigns 60–80% risk, only 4 are fraud. This basically means that if you were **using Jev for decision-making, the agent would ban more innocent posts than fraudulent** - and we can predict (pun intended) that your users won't be happy about that.  
+**As we can see, Jev systematically overestimates risk** - mean predicted risk is 27.6%, while 5.0% of postings are fraudulent. Among the 22 postings it assigns 60–80% risk, only 4 are fraud. This basically means that if you were **using Jev for decision-making, the agent would ban more innocent posts than fraudulent** - and we can predict (pun intended) that your users won't be happy about that.  
 
-**TabPFN's mean predicted risks are 4.8%** with 400 training rows **and 4.4%** with the full training set. On the contrast with Jev, **TabPFN does not blanket-ban innocent postings** - and that means happier users and less support requests to your team (even if the team is agentic!)
+**TabPFN-4's mean predicted risks are 5.9%** with 400 training rows **and 4.5%** with the full training set. On the contrast with Jev, **TabPFN does not blanket-ban innocent postings** - and that means happier users and less support requests to your team (even if the team is agentic!)
 
 ## Summary
 

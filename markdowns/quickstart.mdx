@@ -40,7 +40,7 @@ Use TabPFN's pretrained model with scikit-learn's `fit` / `predict` workflow. St
 Install the client, local package, and example dependencies.
 
 ```python
-%pip install -q tabpfn tabpfn-client scikit-learn
+%pip install -q tabpfn tabpfn-client==0.11.2 scikit-learn openml
 ```
 
 ## Authenticate
@@ -61,13 +61,14 @@ set_access_token(userdata.get('TABPFN_TOKEN'))
 Split the German credit dataset, then evaluate held-out predictions with ROC AUC and accuracy. `fit` supplies context to the pretrained model without updating its weights.
 
 ```python
-from sklearn.datasets import fetch_openml
+import openml
 from sklearn.metrics import accuracy_score, roc_auc_score
 from sklearn.model_selection import train_test_split
 
 from tabpfn_client import TabPFNClassifier
 
-X, y = fetch_openml(data_id=46562, as_frame=True, return_X_y=True)
+dataset = openml.datasets.get_dataset(46562, download_data=True)
+X, y, _, _ = dataset.get_data(target=dataset.default_target_attribute)
 
 X_train, X_test, y_train, y_test = train_test_split(
     X, y, test_size=0.33, random_state=42, stratify=y
@@ -128,7 +129,7 @@ Switch the import to `tabpfn` to run inference on your machine. The first use do
 ```python
 from tabpfn import TabPFNClassifier
 
-X, y = fetch_openml(data_id=46562, as_frame=True, return_X_y=True)
+X, y, _, _ = dataset.get_data(target=dataset.default_target_attribute)
 X_train, X_test, y_train, y_test = train_test_split(
     X, y, test_size=0.33, random_state=42, stratify=y
 )
