@@ -18,7 +18,7 @@ SOURCE = (
 TARGET = (
     Path(__file__).resolve().parent.parent
     / "datasets"
-    / "insurance_claim_modeling"
+    / "insurance_pricing_out_of_time"
     / "motor_policies_2022_2024.csv.gz"
 )
 COLUMNS = [

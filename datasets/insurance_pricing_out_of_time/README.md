@@ -14,4 +14,4 @@ The values are unchanged.
 
 SHA-256: `9450646a4c59455c197c8271b2b2d18fc8c176a9f39805e533a9c037c57462a2`.
 
-The file is the exact data behind the saved outputs of `notebooks/insurance_claim_modeling.ipynb`. To rebuild it from the source, run `scripts/prepare_insurance_data.py`.
+The file is the exact data behind the saved outputs of `notebooks/insurance_pricing_out_of_time.ipynb`. To rebuild it from the source, run `scripts/prepare_insurance_data.py`.
