@@ -1,7 +1,7 @@
 ---
-title: 'TabPFN-3.5 vs Chronos-2: Day-ahead Power Prices'
-description: Forecast tomorrow's 24 hourly EPEX-DE prices with TabPFN-TS through the
-  API, and compare with Chronos-2
+title: 'TabPFN-4 vs Chronos-2: Day-ahead Power Prices'
+description: Forecast tomorrow's 24 hourly EPEX-DE prices with TabPFN-TS on TabPFN-4
+  through the API, and compare with Chronos-2
 icon: bolt
 cookbookTags:
 - time-series
@@ -35,7 +35,7 @@ colab_url: https://colab.research.google.com/github/PriorLabs/tabpfn-cookbook/bl
 
 Power traders bid today for every hour of tomorrow. When they bid, they know the prices up to today and the published forecasts of load and of wind and solar output for tomorrow.
 
-This notebook forecasts German day-ahead prices with [**TabPFN-TS**](https://docs.priorlabs.ai/capabilities/forecasting) through the Prior Labs API, and compares it with **Chronos-2**, a leading forecasting model, on identical inputs.
+This notebook forecasts German day-ahead prices with [**TabPFN-TS**](https://docs.priorlabs.ai/capabilities/forecasting) running on [TabPFN-4](https://priorlabs.ai/technical-reports/tabpfn-4-preview) through the Prior Labs API, and compares it with **Chronos-2**, a leading forecasting model, on identical inputs.
 
 - **Data:** hourly EPEX-DE prices and forecasts, 2012–2017.
 - **Test:** 84 days across 2017, each forecast using only what was known the day before.
@@ -50,7 +50,7 @@ TabPFN-TS runs on the Prior Labs API, so the notebook needs an API key. To run i
 3. Run all cells. The install step may print a pip warning about `requests`; it can be ignored.
 
 ```python
-%pip install -q "tabpfn-time-series==1.4.0" "chronos-forecasting==2.3.2" "tabpfn-client==0.8.0" "pandas==2.3.3" "numpy==2.5.4" "matplotlib==3.11.2" torch
+%pip install -q "tabpfn-time-series==1.4.0" "chronos-forecasting==2.3.2" "tabpfn-client==0.11.2" "pandas==2.3.3" "numpy==2.5.4" "matplotlib==3.11.2" torch
 ```
 
 ```python
@@ -148,10 +148,12 @@ Both models return nine quantiles (10% to 90%) for each of the 24 delivery hours
 
 ### TabPFN-TS
 
-One API fit per delivery day, 84 in total, sent a week at a time. This takes a few minutes, depending on API load; the API allows 60 fits per minute, so the function waits and retries when it hits the limit.
+TabPFN-TS uses TabPFN-3.5 by default; `model_path` selects TabPFN-4. One API fit per delivery day, 84 in total, sent a week at a time. This takes a few minutes, depending on API load; the API allows 60 fits per minute, so the function waits and retries when it hits the limit.
 
 ```python
-tabpfn_ts = TabPFNTSPipeline(tabpfn_mode=TabPFNMode.CLIENT, max_context_length=CONTEXT_HOURS)
+tabpfn_ts = TabPFNTSPipeline(
+    tabpfn_mode=TabPFNMode.CLIENT, max_context_length=CONTEXT_HOURS, tabpfn_model_config={"model_path": "v4_default"}
+)
 
 
 def to_tsdf(frames):
@@ -235,9 +237,9 @@ metrics.round(3)
 ```
 
 ```console
-TabPFN-TS has the lower MAE in 8 of 12 test weeks
+TabPFN-TS has the lower MAE in 10 of 12 test weeks
              MAE   rMAE  80% coverage (%)
-TabPFN-TS  3.394  0.376            81.002
+TabPFN-TS  3.247  0.360            83.085
 Chronos-2  3.654  0.405            78.671
 Naive      9.027  1.000               NaN
 ```
@@ -259,9 +261,9 @@ by_regime.round(2)
 
 ```console
                     TabPFN-TS MAE  Chronos-2 MAE  Difference (%)
-All hours                    3.39           3.65           -7.12
-Weekday peak hours           3.85           4.16           -7.60
-High wind+solar              4.58           6.03          -24.00
+All hours                    3.25           3.65          -11.14
+Weekday peak hours           3.82           4.16           -8.29
+High wind+solar              4.11           6.03          -31.80
 ```
 
 ```python
@@ -303,16 +305,16 @@ pd.Series(averages, name="Average price on 29 October, EUR/MWh").round(1)
 
 ```console
 Actual      -50.8
-TabPFN-TS   -46.3
+TabPFN-TS   -42.8
 Chronos-2   -32.9
 Name: Average price on 29 October, EUR/MWh, dtype: float64
 ```
 
-On Sunday 29 October the price stays near −80 EUR/MWh until mid-afternoon. Both models see the drop coming, but only TabPFN-TS keeps its median at that level; Chronos-2 drifts back towards −40 by midday. Over the whole day the price averaged −51 EUR/MWh; TabPFN-TS forecast −46 and Chronos-2 −33. That gap matters for any decision that depends on the day's price level, such as a position on the daily average price or whether to keep a plant running.
+On Sunday 29 October the price stays near −80 EUR/MWh until mid-afternoon. Both models see the drop coming, but only TabPFN-TS keeps its median at that level; Chronos-2 drifts back towards −40 by midday. Over the whole day the price averaged −51 EUR/MWh; TabPFN-TS forecast −43 and Chronos-2 −33. That gap matters for any decision that depends on the day's price level, such as a position on the daily average price or whether to keep a plant running.
 
 ## Takeaways
 
-- **Lower error on identical inputs.** TabPFN-TS beats Chronos-2 on these weeks, most clearly when wind and solar output is high. Its 10–90% band holds the actual price 81% of the time, as promised.
+- **Lower error on identical inputs.** TabPFN-TS beats Chronos-2 on these weeks, most clearly when wind and solar output is high. Its 10–90% band holds the actual price 83% of the time, close to the promised 80%.
 - **No feature engineering, no training.** One API fit per day on the raw prices and the two published forecasts gives the full quantile forecast.
 - **Backtest before you trade.** Both models saw the same history and inputs, but 12 weeks are a small sample. Check the result over at least a year on your own market.
 - **Adapt it.** Replace the data file and the columns in `COVARIATES` with any drivers known a day ahead, and try a longer history with `max_context_length` (up to 32,768 hours). To see why the model forecasts what it does, see the [time series interpretability](https://docs.priorlabs.ai/cookbook/time_series_interpretability) cookbook.
