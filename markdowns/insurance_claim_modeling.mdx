@@ -1,15 +1,16 @@
 ---
-title: 'Insurance Claim Modeling: TabPFN vs. GLM'
-description: Predict insurance pure premiums on zero-inflated claims data; TabPFN
-  on the raw dataframe vs. hand-engineered actuarial GLM, with per-policy uncertainty
+title: 'Insurance Claim Modeling: TabPFN-4 vs GLM and Gradient Boosting'
+description: Predict the pure premium on the zero-inflated freMTPL2 claims data with
+  TabPFN-4 through the API, with the policy length as a sample weight, and compare
+  with a GLM and gradient boosting
 icon: car-burst
 cookbookTags:
 - regression
 - insurance
+- api
 authors:
-- name: Philipp Singer
-  linkedin: https://www.linkedin.com/in/philippsinger
-  twitter: https://twitter.com/ph_singer
+- name: Paul Egorov
+  linkedin: https://www.linkedin.com/in/paul-egorov/
 colab_url: https://colab.research.google.com/github/PriorLabs/tabpfn-cookbook/blob/main/notebooks/insurance_claim_modeling.ipynb
 ---
 {/* cookbook-meta:start process_markdown.py */}
@@ -18,7 +19,7 @@ colab_url: https://colab.research.google.com/github/PriorLabs/tabpfn-cookbook/bl
 <div className="cookbook-authors">
   <div className="cookbook-author-bar">
     <span className="cookbook-author-by">By</span>
-    <span className="cookbook-author-list"><span className="cookbook-author-entry"><span className="cookbook-author-name">Philipp Singer</span><span className="cookbook-author-links"><a href="https://www.linkedin.com/in/philippsinger" className="cookbook-author-icon-link" aria-label="LinkedIn" target="_blank" rel="noopener noreferrer"><svg className="cookbook-author-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20.447 20.452h-3.554v-5.569c0-1.328-.027-3.037-1.852-3.037-1.853 0-2.136 1.445-2.136 2.939v5.667H9.351V9h3.414v1.561h.046c.477-.9 1.637-1.85 3.37-1.85 3.601 0 4.267 2.37 4.267 5.455v6.286zM5.337 7.433a2.062 2.062 0 1 1 0-4.124 2.062 2.062 0 0 1 0 4.124zM7.119 20.452H3.555V9h3.564v11.452zM22.225 0H1.771C.792 0 0 .774 0 1.729v20.542C0 23.227.792 24 1.771 24h20.451C23.2 24 24 23.227 24 22.271V1.729C24 .774 23.2 0 22.222 0h.003z"/></svg></a><a href="https://twitter.com/ph_singer" className="cookbook-author-icon-link" aria-label="X" target="_blank" rel="noopener noreferrer"><svg className="cookbook-author-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg></a></span></span></span>
+    <span className="cookbook-author-list"><span className="cookbook-author-entry"><span className="cookbook-author-name">Paul Egorov</span><span className="cookbook-author-links"><a href="https://www.linkedin.com/in/paul-egorov/" className="cookbook-author-icon-link" aria-label="LinkedIn" target="_blank" rel="noopener noreferrer"><svg className="cookbook-author-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20.447 20.452h-3.554v-5.569c0-1.328-.027-3.037-1.852-3.037-1.853 0-2.136 1.445-2.136 2.939v5.667H9.351V9h3.414v1.561h.046c.477-.9 1.637-1.85 3.37-1.85 3.601 0 4.267 2.37 4.267 5.455v6.286zM5.337 7.433a2.062 2.062 0 1 1 0-4.124 2.062 2.062 0 0 1 0 4.124zM7.119 20.452H3.555V9h3.564v11.452zM22.225 0H1.771C.792 0 0 .774 0 1.729v20.542C0 23.227.792 24 1.771 24h20.451C23.2 24 24 23.227 24 22.271V1.729C24 .774 23.2 0 22.222 0h.003z"/></svg></a></span></span></span>
   </div>
 </div>
 {/* cookbook-authors:end process_markdown.py */}
@@ -32,711 +33,367 @@ colab_url: https://colab.research.google.com/github/PriorLabs/tabpfn-cookbook/bl
 {/* cookbook-colab:end process_markdown.py */}
 </div>
 {/* cookbook-meta:end process_markdown.py */}
-*Better risk ranking and per-policy uncertainty from the raw dataframe, no feature engineering.*
+*Pure premiums on the standard French motor claims data, from the raw policy table: no feature engineering, no target transform, no GPU.*
 
-Insurance claim data is *zero-inflated*: most policies never claim, and the few that do produce
-heavily right-skewed amounts. Pricing it well is the core actuarial problem, and the classic recipe
-is a **two-stage generalized linear model (GLM)**: a frequency model (how often do claims happen?)
-times a severity model (how large are they?). Making a GLM work takes real feature engineering, 
-binning, one-hot encoding, log-scaling, and choosing link functions and a Tweedie power by hand.
+An insurer sets a price before it knows what a policy will cost. Most policies make no claim, so the prediction target is *zero-inflated*. Policies also run for different lengths of time and therefore expose the insurer to different amounts of risk. The quantity to predict is the **pure premium**: the expected claim cost per year of cover.
 
-[TabPFN](https://github.com/PriorLabs/TabPFN) is a tabular foundation model that learns in a single
-forward pass with **no per-dataset training and no preprocessing**, you hand it the raw dataframe
-(mixed numeric and string columns, missing values and all). This notebook puts TabPFN head-to-head
-with matching scikit-learn GLM baselines on the standard French Motor Third-Party Liability
-(freMTPL2) dataset. For both the GLM and TabPFN we run a **single-stage** direct model and a
-**two-stage** decomposition. The GLM uses the classic frequency × per-claim severity recipe;
-TabPFN uses its natural hurdle-model analogue, occurrence × conditional aggregate cost. Both target
-the same quantity: expected annual claim cost.
+[TabPFN-4](https://priorlabs.ai/technical-reports/tabpfn-4-preview) is a tabular foundation model: it takes the table as context in a single forward pass, with no training and no feature engineering. This notebook predicts the pure premium with **TabPFN-4** through the Prior Labs API. It compares TabPFN-4 with the two models that pricing teams use: an actuarial frequency × severity **GLM** and a frequency × severity **gradient boosting model (GBM)**.
 
-**Bottom line up front:**
+- **Data:** 669,000 policies of freMTPL2, a French motor third-party liability portfolio.
+- **Test:** 25% of the policies are held out, and rows of one policy stay on the same side.
+- **Result:** TabPFN-4 ranks risk better than the GLM and level with gradient boosting, with no feature engineering. Its raw prices need one correction.
 
-- **Better risk ranking, zero feature engineering.** Straight from the 9-column raw dataframe, TabPFN
-  reaches an exposure-weighted **Gini of ~0.34 vs ~0.31** for the best hand-built GLM, better
-  separation of safe from risky policies, which is what drives pricing.
-- **A rich conditional cost distribution per policy.** Given that a claim occurs, TabPFN returns the
-  expected cost and any quantile, with a shape that adapts per policy, handy for understanding the
-  severity tail.
-- **Calibration on par, with one optional adjustment.** A single portfolio-level rescale,
-  estimated on held-out training data, brings TabPFN's Tweedie deviance close to the GLMs while
-  leaving its stronger ranking untouched.
+## Setup
 
-We score with the metrics actuaries actually use: the **exposure-weighted Gini** (ranking / lift) and
-**Tweedie deviance / D²** (calibration, the standard loss for zero-inflated cost; both are
-defined in the Metrics section below).
+TabPFN-4 runs on the Prior Labs API, so the notebook needs an API key and no GPU. To run it:
 
-> **Requirements.** This notebook runs on the hosted TabPFN client (`tabpfn-client`), so no local GPU is
-> needed; you just need a free API token (see the setup cells below). Baselines, dataset explanation and metrics follow scikit-learn's
-> [Tweedie regression on insurance claims](https://scikit-learn.org/stable/auto_examples/linear_model/plot_tweedie_regression_insurance_claims.html) example which motivated this tutorial.
+1. Create a key at [platform.priorlabs.ai/account/api-keys](https://platform.priorlabs.ai/account/api-keys).
+2. In Colab, click the key icon in the left sidebar, add a secret named `TABPFN_TOKEN` with your key, and switch on notebook access. Outside Colab, set the `TABPFN_TOKEN` environment variable. If neither is set, the notebook asks for the key; the input is hidden.
+3. Run all cells. The notebook takes a few minutes.
 
 ```python
-!pip install tabpfn_client matplotlib scikit-learn
+%pip install -q "tabpfn-client==0.11.2" "scikit-learn==1.9.0" "pandas==2.3.3" "numpy==2.5.4" "matplotlib==3.11.2"
 ```
 
 ```python
+import os
+import time
 import warnings
+from getpass import getpass
 
-# tabpfn-client warns that the full-output criterion needs the local tabpfn package; not needed here.
-warnings.filterwarnings("ignore", message="Optional dependencies 'tabpfn' and 'torch'")
-
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
-
+import tabpfn_client
+from sklearn.compose import make_column_transformer
 from sklearn.datasets import fetch_openml
-from sklearn.model_selection import train_test_split
-from sklearn.compose import ColumnTransformer
-from sklearn.pipeline import Pipeline, make_pipeline
-from sklearn.preprocessing import (
-    KBinsDiscretizer, OneHotEncoder, StandardScaler, FunctionTransformer,
-)
-from sklearn.linear_model import PoissonRegressor, GammaRegressor, TweedieRegressor
-from sklearn.metrics import mean_tweedie_deviance, d2_tweedie_score, auc
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.linear_model import GammaRegressor, PoissonRegressor
+from sklearn.metrics import auc, mean_tweedie_deviance
+from sklearn.model_selection import GroupShuffleSplit
+from sklearn.preprocessing import KBinsDiscretizer, OneHotEncoder
+from tabpfn_client import TabPFNRegressor
+from tabpfn_client.api_models import ModelVersion
 
+%config InlineBackend.figure_format = "retina"
+warnings.simplefilter("ignore")
+plt.style.use("seaborn-v0_8-whitegrid")
+COLORS = {"GLM": "#F28E2B", "GBM": "#8C8C8C", "TabPFN-4": "#4E79A7", "Actual": "#222222"}
 
-# Benign numeric overflow in TabPFN's inverse target transform (expm1 on the far
-# tail of the output distribution's support); results are unaffected.
-warnings.filterwarnings("ignore", message="overflow encountered in exp")
-
-RANDOM_STATE = 0
-N_ESTIMATORS = 8
-FEATURES = ["VehAge", "DrivAge", "VehBrand", "VehPower", "VehGas",
-            "Region", "Area", "BonusMalus", "Density"]
+try:
+    from google.colab import userdata
+    token = userdata.get("TABPFN_TOKEN")
+except Exception:  # not in Colab, or no secret with that name
+    token = os.environ.get("TABPFN_TOKEN") or getpass("TabPFN API key: ")
+tabpfn_client.set_access_token(token.strip())
+_ = tabpfn_client.get_api_usage()  # fails here if the key is wrong
 ```
 
-In this notebook, we use the TabPFN client to access the API, so no hardware is required to run the model.
+## Data
+
+The data is freMTPL2 from the R package CASdatasets, the standard public dataset for claim modelling, loaded from OpenML. It has a table of policies and a table of claims:
+
+- 9 rating factors per policy: driver age, bonus-malus, vehicle age, power, brand and fuel, region, area and population density;
+- `Exposure`, the policy length in years;
+- one row per claim with its amount, in the claims table.
+
+The target is the pure premium, claim cost divided by exposure. Two choices follow pricing practice:
+
+- **The cost comes from the claims table.** 9,116 policies declare a claim that has no amount in the claims table. Their cost is unknown, not zero, so we leave them out.
+- **Large losses are capped** at 200,000 per policy. A few very large claims would otherwise drive every result, so a pricing team prices the part above the cap separately.
 
 ```python
-from tabpfn_client import TabPFNClassifier, TabPFNRegressor, get_access_token
-token = get_access_token()
+policies = fetch_openml(data_id=41214, as_frame=True).frame
+claim_table = fetch_openml(data_id=41215, as_frame=True).frame
+per_policy = claim_table.groupby("IDpol")["ClaimAmount"].agg(["sum", "size"])
+unknown_cost = (policies["ClaimNb"] > 0) & ~policies["IDpol"].isin(per_policy.index)
+raw = policies[~unknown_cost].reset_index(drop=True)
 
-# uncomment for local version
-# from tabpfn import TabPFNClassifier, TabPFNRegressor
-```
+CATEGORICAL = ["VehBrand", "VehGas", "Region", "Area"]
+NUMERIC = ["DrivAge", "BonusMalus", "VehAge", "VehPower", "Density"]
+X = raw[CATEGORICAL + NUMERIC].astype({column: str for column in CATEGORICAL})
 
-## The data
+CAP = 200_000
+years = raw["Exposure"].clip(upper=1).to_numpy()
+cost = raw["IDpol"].map(per_policy["sum"]).fillna(0).clip(upper=CAP).to_numpy()
+claims = raw["IDpol"].map(per_policy["size"]).fillna(0).to_numpy()
+print(f"{len(raw):,} policies, {np.mean(cost == 0):.0%} without claim cost, {int((raw['IDpol'].map(per_policy['sum']) > CAP).sum())} capped")
+print(f"Cost per year of cover: {cost.sum() / years.sum():.0f}; plain average of the rows' cost per year: {np.mean(cost / years):.0f}")
 
-Each row is an insurance **policy** — a contract between the insurer and a policyholder — described
-by driver age, vehicle age, vehicle power, region, and so on. A **claim** is a request for
-compensation; the **claim amount** is what the insurer pays out. **Exposure** is how long the policy
-was actually observed, measured in years: a policy on the books for the full period has
-`Exposure = 1.0`, one observed for six months has `Exposure ≈ 0.5`. It matters because a policy
-watched for two months has had far less opportunity to claim than one watched all year, so every
-rate below is expressed *per unit of exposure*.
+LENGTHS = ["Up to 3\nmonths", "3 to 6\nmonths", "6 to 9\nmonths", "9 to 12\nmonths", "Full\nyear"]
+length = pd.cut(years, [0, 0.25, 0.5, 0.75, 0.999, 1], labels=LENGTHS)
+by_length = pd.DataFrame({"cost": cost, "years": years}).groupby(length, observed=True).sum()
+per_year = by_length["cost"] / by_length["years"]
 
-Our target is the **pure premium**: the expected claim cost per unit of exposure, i.e., the
-break-even price of the risk. There are two classic ways to model it:
-
-- **Single-stage:** model the total claim cost per unit exposure directly.
-- **Two-stage:** model the claim *frequency* (claims per year) and the *severity* (average amount per
-  claim) separately, then multiply.
-
-The column `reMTPL2freq` holds one row per policy (risk features, claim count `ClaimNb`, and `Exposure`), `freMTPL2sev` holds the individual claim amounts. We aggregate claim amounts per policy and join;
-policies with no claim get `ClaimAmount = 0`. We apply the same light cleaning as the scikit-learn
-example (cap extreme values, make `ClaimNb` consistent with `ClaimAmount`) and derive the targets
-`Frequency = ClaimNb / Exposure`, `AvgClaimAmount = ClaimAmount / ClaimNb`, and
-`PurePremium = ClaimAmount / Exposure`.
-
-Note the feature columns: `VehBrand`, `VehGas`, `Region`, `Area` are **strings**, the rest are
-numeric on very different scales. A GLM cannot consume this directly; TabPFN can.
-
-```python
-freq = fetch_openml(data_id=41214, as_frame=True).frame   # policies: features + ClaimNb + Exposure
-sev = fetch_openml(data_id=41215, as_frame=True).frame     # individual claim amounts
-
-df = freq.copy()
-df["ClaimAmount"] = df["IDpol"].map(sev.groupby("IDpol")["ClaimAmount"].sum()).fillna(0.0)
-
-# Standard cleaning.
-df["ClaimNb"] = df["ClaimNb"].clip(upper=4)
-df["Exposure"] = df["Exposure"].clip(upper=1)
-df["ClaimAmount"] = df["ClaimAmount"].clip(upper=200_000)
-df.loc[(df["ClaimAmount"] == 0) & (df["ClaimNb"] >= 1), "ClaimNb"] = 0
-
-# Insurance companies are interested in modeling the Pure Premium, that is
-# the expected total claim amount per unit of exposure for each policyholder
-# in their portfolio:
-df["PurePremium"] = df["ClaimAmount"] / df["Exposure"]
-
-# This can be indirectly approximated by a 2-step modeling: the product of the
-# Frequency times the average claim amount per claim:
-df["Frequency"] = df["ClaimNb"] / df["Exposure"]
-df["AvgClaimAmount"] = df["ClaimAmount"] / np.fmax(df["ClaimNb"], 1)
-
-zero = (df["ClaimAmount"] == 0).mean()
-print(f"{len(df):,} policies | {100 * zero:.1f}% have ZERO claim amount | "
-      f"{(df.ClaimAmount > 0).sum():,} claims")
-df[FEATURES + ["Exposure", "ClaimNb", "ClaimAmount", "PurePremium", "Frequency", "AvgClaimAmount"]].sort_values("ClaimAmount", ascending=False).head()
-```
-
-```console
-678,013 policies | 96.3% have ZERO claim amount | 24,944 claims
-        VehAge  DrivAge VehBrand  VehPower     VehGas Region Area  BonusMalus  \
-298185       5       31       B2         7   'Diesel'    R24    B          51
-135927      12       27       B2         4  'Regular'    R24    C          90
-75668        3       46       B1         6   'Diesel'    R24    A          50
-231941      13       21       B1         4   'Diesel'    R24    A         140
-568614       9       72       B1         5   'Diesel'    R24    C          50
-
-        Density  Exposure  ClaimNb  ClaimAmount   PurePremium  Frequency  \
-298185       60      0.42        1     200000.0  4.761905e+05   2.380952
-135927      319      1.00        1     200000.0  2.000000e+05   1.000000
-75668        10      0.75        1     200000.0  2.666667e+05   1.333333
-231941       37      0.16        2     200000.0  1.250000e+06  12.500000
-568614      405      0.36        1     200000.0  5.555556e+05   2.777778
-
-        AvgClaimAmount
-298185        200000.0
-135927        200000.0
-75668         200000.0
-231941        100000.0
-568614        200000.0
-```
-
-```python
-fig, ax = plt.subplots(1, 2, figsize=(11, 3.6))
-ax[0].bar(["no claim", "claim"],
-          [(df.ClaimAmount == 0).mean(), (df.ClaimAmount > 0).mean()],
-          color=["#9aa7b0", "#c0504d"])
-ax[0].set_ylabel("fraction of policies")
-ax[0].set_title("Zero-inflation: ~96% of policies never claim")
-
-pos = df.loc[df.ClaimAmount > 0, "ClaimAmount"]
-ax[1].hist(np.log10(pos), bins=50, color="#c0504d")
-ax[1].set_xlabel("log10(ClaimAmount)")
-ax[1].set_title("Severity is heavy-tailed | given a claim")
-plt.tight_layout()
+fig, (left, right) = plt.subplots(1, 2, figsize=(14, 3.5))
+shares = [np.mean(cost == 0), np.mean(cost > 0)]
+left.bar(["No claim cost", "Claim cost"], shares, color=[COLORS["GBM"], COLORS["TabPFN-4"]])
+for position, share in enumerate(shares):
+    left.text(position, share + 0.02, f"{share:.0%}", ha="center")
+left.set(title="Most policies cost nothing", ylabel="Share of policies", ylim=(0, 1.1))
+right.bar(LENGTHS, per_year, color=COLORS["TabPFN-4"])
+for position, value in enumerate(per_year):
+    right.text(position, value + 8, f"{value:.0f}", ha="center")
+right.set(title="Short policies cost more per year of cover", xlabel="Policy length", ylabel="Claim cost per year of cover",
+          ylim=(0, 1.12 * per_year.max()))
 plt.show()
 ```
 
-![The data](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/insurance_claim_modeling/plot-01.png)
+```console
+668,897 policies, 96% without claim cost, 20 capped
+Cost per year of cover: 147; plain average of the rows' cost per year: 346
+```
 
-We hold out 25% of policies for testing with a **random** split. A production pricing model would
-usually be validated *out of time* (train on older policy years, test on newer) to catch drift, but
-freMTPL2 ships without a usable time index, so we follow the scikit-learn example and split at
-random; a simplification worth remembering for similar use cases.
+![Data](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/insurance_claim_modeling/plot-01.png)
+
+The right-hand chart is why policy length matters on this data. A policy in force for up to three months costs 409 per year of cover, a full-year policy 85. The plain average of the rows' cost per year is therefore 346, more than twice the cost per year of the portfolio, 147. A model that does not weight each row by its exposure prices the whole portfolio far too high.
+
+### How the test works
+
+freMTPL2 has no year column, so a test on a later year is not possible. We hold out 25% of the policies instead. One policy can be cut into several rows with the same rating factors, so rows with identical rating factors stay on the same side of the split. Otherwise a flexible model can recognise a test policy from its training rows.
+
+We hold back 20% of the remaining policies as a **calibration set**. No model sees them in training. In the Results section they tell us whether a model's price level is right.
+
+Three numbers score a model on the test policies, each weighted by exposure:
+
+- **Gini:** how well the model separates high-risk policies from low-risk ones. Sort the policies from lowest to highest predicted premium and plot the share of claim cost against the share of exposure (the Lorenz curve). The Gini is 1 minus twice the area under that curve. 0 means no ranking, and higher is better. Ranking is what lets an insurer charge each risk its own price.
+- **Price level:** total predicted cost over total actual cost. 1.0 means the portfolio as a whole is priced right.
+- **Tweedie deviance** (power 1.5): one score for ranking and level together, and the usual loss for a cost that is mostly zero. Lower is better.
 
 ```python
-df_train, df_test = train_test_split(df, test_size=0.25, random_state=RANDOM_STATE)
-pp_true = df_test["PurePremium"].to_numpy()
-weight = df_test["Exposure"].to_numpy()          # exposure-weighting for the metrics
-print(f"train {len(df_train):,} | test {len(df_test):,}")
+groups = X.groupby(CATEGORICAL + NUMERIC, sort=False).ngroup().to_numpy()  # identical rating factors
+rest, test = next(GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=0).split(X, groups=groups))
+fit_part, cal_part = next(GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=0).split(rest, groups=groups[rest]))
+train, cal = rest[fit_part], rest[cal_part]
+held = np.r_[cal, test]                # the rows every model predicts
+with_claim = train[claims[train] > 0]  # the training rows of the severity models
+print(f"train: {len(train):,} | calibration: {len(cal):,} | test: {len(test):,} rows")
+
+
+def lorenz(rows, premium):
+    """Share of exposure and share of claim cost, policies sorted from lowest to highest premium."""
+    order = rows[np.argsort(premium[rows], kind="stable")]
+    return np.r_[0, np.cumsum(years[order])] / years[order].sum(), np.r_[0, np.cumsum(cost[order])] / cost[order].sum()
+
+
+def gini(rows, premium):
+    return 1 - 2 * auc(*lorenz(rows, premium))
+
+
+def price_level(rows, premium):
+    return (premium[rows] * years[rows]).sum() / cost[rows].sum()
+
+
+def deviance(rows, premium):
+    return mean_tweedie_deviance(cost[rows] / years[rows], premium[rows], sample_weight=years[rows], power=1.5)
+
+
+premiums = {}
 ```
 
 ```console
-train 508,509 | test 169,504
+train: 401,605 | calibration: 100,153 | test: 167,139 rows
 ```
 
-## Metrics
+## Models
 
-Two questions matter for a pricing model, and they need different metrics.
+All three models predict the same target, a rate per year of cover, and all three get the policy length, the exposure of each row, as its weight. In the GLM and the GBM the weight multiplies the loss of the row, so a policy in force for one month counts for a twelfth of one in force all year.
 
-**Ranking / lift — does the model sort safe from risky policies?** This is what segmentation and
-pricing rely on, and our headline metric. We use the **exposure-weighted Gini**. Sort policies from
-safest to riskiest by predicted premium, then trace the cumulative share of *actual* claim cost
-against the cumulative share of exposure — the Lorenz curve $L(u)$. The Gini is (twice) the area
-between that curve and the diagonal:
+### GLM
 
-$$\mathrm{Gini} = 1 - 2\int_0^1 L(u)\,du$$
-
-Higher is better; a model with no information scores 0. In code it is `1 - 2 * auc(cum_exposure,
-cum_claims)`.
-
-**Calibration — is the predicted premium level right?** We use the **Tweedie deviance** (lower is
-better) and its normalized cousin **D²** (higher is better, an R²-style score), the standard loss for
-zero-inflated, right-skewed cost targets. This is exactly the GLM's own training objective.
-
-We deliberately skip MAE (degenerate on a 96%-zero target — it rewards predicting near-zero for
-everyone) and RMSE (dominated by a handful of catastrophic claims).
+The GLM is the pricing standard. A Poisson model predicts the claims per year, a Gamma model the cost per claim, and the pure premium is their product. A GLM is linear, so the table first becomes a design matrix: each numeric column is cut into ten bins, and each categorical column is one-hot encoded.
 
 ```python
-def gini_exposure(y_true, y_pred, exposure):
-    order = np.argsort(y_pred)                     # ascending: safest -> riskiest
-    exp = np.asarray(exposure)[order]
-    claim = np.asarray(y_true)[order] * exp
-    cum_claim = np.cumsum(claim) / claim.sum()
-    cum_exp = np.cumsum(exp) / exp.sum()
-    return 1 - 2 * auc(cum_exp, cum_claim)
-
-def scores(pred):
-    pred = np.clip(pred, 1e-6, None)               # Tweedie deviance needs strictly positive
-    return {
-        "Gini (exposure)  up": gini_exposure(pp_true, pred, weight),
-        "D2 (Tweedie 1.9)  up": d2_tweedie_score(pp_true, pred, sample_weight=weight, power=1.9),
-        "Tweedie dev 1.9  down": mean_tweedie_deviance(pp_true, pred, sample_weight=weight, power=1.9),
-        "Tweedie dev 1.5  down": mean_tweedie_deviance(pp_true, pred, sample_weight=weight, power=1.5),
-    }
-```
-
-## GLM baselines
-
-A GLM (generalized linear model) is a linear model with a link function — here a log link, so
-predictions stay positive. Being linear, every feature has to be hand-engineered into a numeric
-design matrix: bin the skewed numerics, one-hot the categoricals, log-and-scale the heavy-tailed one.
-On that shared design matrix we fit the two classic recipes for the pure premium — a **single-stage**
-direct Tweedie model, then the **two-stage** frequency × severity product.
-
-The hyperparameters (Tweedie power, regularization strengths) are taken straight from the
-scikit-learn tutorial and left untuned; in practice you would grid-search them. That cuts both ways
-in this comparison — TabPFN is also run untuned, on its defaults.
-
-### Single-stage GLM: direct Tweedie on pure premium
-
-The simplest recipe: one `TweedieRegressor` fit straight on `PurePremium`, weighted by `Exposure`. No
-occurrence/severity split — a single model for the whole target. We set `power=1.9` following the
-scikit-learn tutorial.
-
-```python
-def make_glm_preprocessor():
-    # A fresh ColumnTransformer per model (so fitting one does not overwrite another).
-    log_scale = make_pipeline(FunctionTransformer(np.log, validate=False), StandardScaler())
-    return ColumnTransformer([
-        ("binned", KBinsDiscretizer(n_bins=10, random_state=RANDOM_STATE), ["VehAge", "DrivAge"]),
-        ("onehot", OneHotEncoder(handle_unknown="ignore"),
-         ["VehBrand", "VehPower", "VehGas", "Region", "Area"]),
-        ("passthrough", "passthrough", ["BonusMalus"]),
-        ("log_scaled", log_scale, ["Density"]),
-    ], remainder="drop")
-
-Xtr = df_train[FEATURES]
-n_design = make_glm_preprocessor().fit_transform(Xtr).shape[1]
-print(f"GLM design matrix: {n_design} engineered columns from {len(FEATURES)} raw features")
-
-# Single-stage: a direct Tweedie model on the pure premium, weighted by exposure.
-glm_tweedie = Pipeline([("prep", make_glm_preprocessor()),
-                        ("reg", TweedieRegressor(power=1.9, alpha=0.1, max_iter=1000))])
-glm_tweedie.fit(Xtr, df_train["PurePremium"], reg__sample_weight=df_train["Exposure"])
-pp_glm_tweedie = glm_tweedie.predict(df_test[FEATURES])
-scores(pp_glm_tweedie)
-```
-
-```console
-GLM design matrix: 75 engineered columns from 9 raw features
-{'Gini (exposure)  up': 0.2883310924949033,
- 'D2 (Tweedie 1.9)  up': 0.013734740755400598,
- 'Tweedie dev 1.9  down': 33.87828097427191,
- 'Tweedie dev 1.5  down': 76.40871982023906}
-```
-
-### Two-stage GLM: frequency × severity
-
-The classic actuarial product: a **Poisson** frequency model (how often claims happen, weighted by
-exposure) times a **Gamma** severity model (average amount per claim, fit on claim rows only and
-weighted by claim count). Their product is the expected cost per unit exposure. Again, we follow the
-scikit-learn tutorial and set the hyperparameters accordingly.
-
-```python
-# Stage 1 - frequency: Poisson, weighted by exposure.
-glm_freq = Pipeline([("prep", make_glm_preprocessor()),
-                     ("reg", PoissonRegressor(alpha=1e-4, max_iter=500))])
-glm_freq.fit(Xtr, df_train["Frequency"], reg__sample_weight=df_train["Exposure"])
-
-# Stage 2 - severity: Gamma on claim rows only, weighted by claim count.
-claim = df_train["ClaimAmount"] > 0
-glm_sev = Pipeline([("prep", make_glm_preprocessor()),
-                    ("reg", GammaRegressor(alpha=10.0, max_iter=500))])
-glm_sev.fit(Xtr[claim.values], df_train.loc[claim, "AvgClaimAmount"],
-            reg__sample_weight=df_train.loc[claim, "ClaimNb"])
-
-pp_glm_product = glm_freq.predict(df_test[FEATURES]) * glm_sev.predict(df_test[FEATURES])
-scores(pp_glm_product)
-```
-
-```console
-{'Gini (exposure)  up': 0.3057401637188083,
- 'D2 (Tweedie 1.9)  up': 0.014582963672741034,
- 'Tweedie dev 1.9  down': 33.84914445744429,
- 'Tweedie dev 1.5  down': 76.16497654067228}
-```
-
-## TabPFN
-
-Now the same problem with TabPFN — but we feed the **raw dataframe**: strings, integers and floats
-together, no encoding, no scaling, no binning, no per-dataset tuning.
-
-GLMs fold exposure in through `sample_weight` and an offset. TabPFN has neither, so we hand it the
-information directly instead:
-
-- **Exposure becomes an ordinary input feature.** TabPFN learns its effect from the data rather than
-  you specifying it as an offset. We model the *bounded* `ClaimAmount` rather than the exploding
-  per-exposure `PurePremium` (dividing a claim by a tiny exposure blows up the tail).
-- **The pure premium is read off with a counterfactual query.** We predict every test policy at a
-  full year of exposure (`Exposure = 1.0`), so the output is already the expected cost per unit of
-  exposure, no division needed.
-
-### Single-stage TabPFN: regress the claim amount directly
-
-Start with the simplest thing that could work: hand a single `TabPFNRegressor` the raw, 96%-zero
-`ClaimAmount` and query at full exposure. One `.fit()`, one `.predict()`, default settings — nothing
-else. `.predict()` returns the mean of TabPFN's predicted distribution, the estimator of expected
-cost.
-
-```python
-tab_features = FEATURES + ["Exposure"]
-X_tr = df_train[tab_features]
-
-# Counterfactual test set: every policy evaluated at a FULL year of exposure.
-X_te_unit = df_test[tab_features].copy()
-X_te_unit["Exposure"] = 1.0
-
-reg_single = TabPFNRegressor(n_estimators=N_ESTIMATORS, ignore_pretraining_limits=True)
-reg_single.fit(X_tr, df_train["ClaimAmount"])
-pp_single_vanilla = reg_single.predict(X_te_unit)   # plain mean point-estimate
-scores(pp_single_vanilla)
-```
-
-```console
-{'Gini (exposure)  up': 0.34097615170512585,
- 'D2 (Tweedie 1.9)  up': -0.053670604189254956,
- 'Tweedie dev 1.9  down': 36.19365931067585,
- 'Tweedie dev 1.5  down': 86.095586488555}
-```
-
-The ranking is already ahead of both GLMs, but the calibration is off: the Tweedie deviance is
-worse than the GLMs' and D² is negative. TabPFN's default target handling is not built for a target
-that is 96% zeros with a heavy tail on the rest.
-
-The fix is the same one the GLMs bake in through their log link: model the target on a **log scale**.
-TabPFN exposes this as a target transform, `1_plus_log` (fit on `log(1 + y)`, invert on output), the
-natural choice for monetary amounts. This is the one modeling knob we touch.
-
-```python
-reg_single = TabPFNRegressor(
-    n_estimators=N_ESTIMATORS, ignore_pretraining_limits=True,
-    inference_config={"REGRESSION_Y_PREPROCESS_TRANSFORMS": ("1_plus_log",)},
+design = make_column_transformer(
+    (KBinsDiscretizer(n_bins=10, encode="onehot", strategy="quantile", subsample=None), NUMERIC),
+    (OneHotEncoder(handle_unknown="ignore", min_frequency=20), CATEGORICAL),
 )
-reg_single.fit(X_tr, df_train["ClaimAmount"])
-pp_tabpfn_single = reg_single.predict(X_te_unit)    # plain mean point-estimate
-scores(pp_tabpfn_single)
+Z = design.fit(X.iloc[train]).transform(X)
+frequency = PoissonRegressor(alpha=1e-4, max_iter=1000)
+frequency.fit(Z[train], claims[train] / years[train], sample_weight=years[train])
+severity = GammaRegressor(alpha=100.0, max_iter=1000)
+severity.fit(Z[with_claim], cost[with_claim] / claims[with_claim], sample_weight=claims[with_claim])
+premiums["GLM"] = frequency.predict(Z) * severity.predict(Z)
+print(f"GLM: {X.shape[1]} raw columns became {Z.shape[1]} design columns")
 ```
 
 ```console
-{'Gini (exposure)  up': 0.3484222647927837,
- 'D2 (Tweedie 1.9)  up': 0.011464666094123888,
- 'Tweedie dev 1.9  down': 33.956258198437965,
- 'Tweedie dev 1.5  down': 77.02635242065648}
+GLM: 9 raw columns became 82 design columns
 ```
 
-The ranking improves slightly, and the calibration now matches the GLMs: D² turns positive and the
-Tweedie deviance lands within 0.1 of the two-stage GLM.
+### GBM
 
-### Two-stage TabPFN: occurrence × conditional aggregate cost
-
-A hurdle-model analogue of the actuarial decomposition, with no Poisson/Gamma machinery, just two
-TabPFN models:
-
-- **Stage 1 — occurrence:** a `TabPFNClassifier` for `P(claim > 0)`.
-- **Stage 2 — conditional cost:** a `TabPFNRegressor` for
-  `E[ClaimAmount | claim > 0]`, trained on positive-loss policy rows only.
-
-Expected cost is `P(claim) × conditional cost`. Both stages are queried at `Exposure = 1.0`, so the product
-is already the pure premium. We use each stage's **mean** here; the next section pulls stage 2's full
-predictive distribution for a handful of example policies.
+The GBM is the usual challenger: the same two models as gradient-boosted trees, which take the columns as they are. For both baselines we picked the regularisation strength and the tree size from a small grid on the calibration set.
 
 ```python
-# Stage 1: occurrence  P(claim > 0 | full year)
-clf = TabPFNClassifier(n_estimators=N_ESTIMATORS, ignore_pretraining_limits=True)
-clf.fit(X_tr, (df_train["ClaimAmount"] > 0).astype(int))
-p_claim = clf.predict_proba(X_te_unit)[:, list(clf.classes_).index(1)]
-```
-
-```python
-# Stage 2: conditional cost  E[ClaimAmount | claim > 0], trained on claim rows only.
-pos = (df_train["ClaimAmount"] > 0).values
-reg_sev = TabPFNRegressor(
-    n_estimators=N_ESTIMATORS, ignore_pretraining_limits=True,
-    inference_config={"REGRESSION_Y_PREPROCESS_TRANSFORMS": ("1_plus_log",)},
-)
-reg_sev.fit(X_tr[pos], df_train.loc[pos, "ClaimAmount"])
-sev_mean = reg_sev.predict(X_te_unit)          # mean severity per policy (point estimate)
-
-pp_tabpfn = p_claim * sev_mean
-scores(pp_tabpfn)
+X_gbm = X.astype({column: "category" for column in CATEGORICAL})
+settings = dict(categorical_features="from_dtype", learning_rate=0.05, max_iter=2000, early_stopping=True, random_state=0)
+frequency = HistGradientBoostingRegressor(loss="poisson", **settings)
+frequency.fit(X_gbm.iloc[train], claims[train] / years[train], sample_weight=years[train])
+severity = HistGradientBoostingRegressor(loss="gamma", **settings)
+severity.fit(X_gbm.iloc[with_claim], cost[with_claim] / claims[with_claim], sample_weight=claims[with_claim])
+premiums["GBM"] = frequency.predict(X_gbm) * severity.predict(X_gbm)
+print(f"GBM: {frequency.n_iter_} trees for frequency, {severity.n_iter_} for severity")
 ```
 
 ```console
-{'Gini (exposure)  up': 0.33475998106700655,
- 'D2 (Tweedie 1.9)  up': 0.00879719581154792,
- 'Tweedie dev 1.9  down': 34.047885990126424,
- 'Tweedie dev 1.5  down': 76.88584818144315}
+GBM: 86 trees for frequency, 10 for severity
 ```
 
-The two-stage TabPFN solution also beats both GLMs on Gini. The single-stage log-target model ranks
-slightly better still; what the decomposition buys is the per-policy conditional cost distribution
-we look at next.
+### TabPFN-4
 
-## Per-policy uncertainty: the conditional cost distribution
+TabPFN-4 takes the raw table, strings and missing values included, and predicts the pure premium directly: one model, one `fit` call, no grid. Two options fit this problem:
 
-Conditional on a positive claim amount, both models give a
-*distribution* per policy. The difference
-is shape: a standard Gamma uses one
-dispersion φ for the whole portfolio, so every policy gets the same coefficient of variation and skew
-and its quantiles are just the mean rescaled. TabPFN's distribution can change shape from policy to
-policy, and reading it off costs nothing extra, `output_type="full"` returns the mean plus any
-quantile.
+- `presets="zero_inflated"` sets the model up for a zero-inflated target: one that is never negative and has many zeros.
+- `sample_weight` takes the policy length. Each row passes its exposure as a sample weight, and TabPFN-4 reads the weight as an input: a row counts roughly as that many rows.
 
-We pull the full output for a spread of example policies.
+This is the recommended setup for a target with exposure: the target is the raw cost per year, the exposure is the sample weight, and the exposure is never a feature.
+
+`create_default_for_version` pins the model version, so the numbers stay the same after later releases.
 
 ```python
-# Pick a spread of example policies across the predicted conditional-cost range, then request the
-# FULL predictive distribution for just those (the client caps full output at a few hundred rows).
-order = np.argsort(sev_mean)
-sel = order[np.linspace(0, len(order) - 1, 80).astype(int)]
-
-dist = reg_sev.predict(X_te_unit.iloc[sel], output_type="full",
-                       quantiles=[0.1, 0.25, 0.5, 0.75, 0.9, 0.99])
-np.asarray(dist["quantiles"]).shape   # (6 quantiles, len(sel) policies)
+start = time.perf_counter()
+model = TabPFNRegressor.create_default_for_version(ModelVersion.V4, presets="zero_inflated")
+model.fit(X.iloc[train], cost[train] / years[train], sample_weight=years[train])
+premiums["TabPFN-4"] = np.full(len(X), np.nan)
+premiums["TabPFN-4"][held] = model.predict(X.iloc[held])
+print(f"TabPFN-4: fit on {len(train):,} rows and {len(held):,} predictions in {time.perf_counter() - start:.0f} s")
 ```
 
 ```console
-(6, 80)
+TabPFN-4: fit on 401,605 rows and 267,292 predictions in 73 s
 ```
-
-The chart below plots those policies ordered from lower → higher predicted conditional cost. The two
-lines are the **conditional mean** used as the severity component of the price (red, dashed) and the
-**conditional median** (dark); the shaded fan
-is the predictive interval — the inner band the 25th–75th percentile (the typical range), the outer
-the 10th–99th (reaching into the tail). The fan reaches higher amounts as predicted conditional cost
-increases, and the dashed mean **rides above the median** — that gap is the heavy tail at work. Using
-the conditional mean in `P(claim) × conditional cost` carries the cost of rare large claims, which a
-median-only summary would miss.
-
-```python
-q = np.asarray(dist["quantiles"])                       # (6, len(sel)) quantiles
-p10, p25, median, p75, p90, p99 = q
-mean = np.asarray(dist["mean"])
-x = np.arange(len(sel))
-
-fig, ax = plt.subplots(figsize=(9, 4.4))
-ax.fill_between(x, p10, p99, color="#4f81bd", alpha=0.15, lw=0, label="10th-99th percentile")
-ax.fill_between(x, p25, p75, color="#4f81bd", alpha=0.35, lw=0, label="25th-75th percentile")
-ax.plot(x, median, color="#1f3b63", lw=2, label="median")
-ax.plot(x, mean, color="#c0504d", lw=1.8, ls="--", label="conditional mean (pricing component)")
-
-ax.set_yscale("log")
-ax.margins(x=0)
-ax.set_xticks([])
-ax.set_xlabel("example policies, ordered by predicted conditional cost (low to high)")
-ax.set_ylabel("claim amount given a claim")
-ax.set_title("TabPFN predicts a full conditional cost distribution per policy, not just a mean")
-ax.grid(axis="y", ls=":", alpha=0.4)
-ax.spines["top"].set_visible(False)
-ax.spines["right"].set_visible(False)
-ax.legend(frameon=False, fontsize=9, loc="upper left")
-plt.tight_layout()
-plt.show()
-```
-
-![Per-policy uncertainty: the conditional cost distribution](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/insurance_claim_modeling/plot-02.png)
-
-## Optional: matching the GLM on calibration
-
-The two-stage TabPFN *ranks* well but **under-prices the portfolio**: summed over the test set it
-charges only ~83% of the actual claim cost. The actuarial GLMs handle the portfolio level more
-naturally through their exposure-weighted likelihood and fitted intercept, although their balance
-can still depend on the model and regularization.
-
-We can give TabPFN one matching degree of freedom: a **constant factor** = actual claim cost ÷
-predicted cost, estimated on a calibration slice held out of training (never the test set). Because it
-is a constant, `c · (p × s)` orders policies exactly like `p × s` — so it adjusts the portfolio
-*level* without moving the *ranking* one bit.
-
-One TabPFN-specific catch: TabPFN predicts by conditioning on its training rows *in-context*, so it
-effectively memorizes them — a policy it saw at fit time gets an unrealistically good prediction.
-Estimating the factor on such rows would under-correct, so we re-fit both stages on a subset
-(`df_fit`) and score the held-out slice (`df_cal`) they never saw.
-
-```python
-# Calibration slice held out of TRAIN (never test); models re-fit WITHOUT it so the
-# scored rows were not memorized in-context.
-df_fit, df_cal = train_test_split(df_train, test_size=0.1, random_state=RANDOM_STATE)
-X_fit = df_fit[tab_features]
-X_cal_unit = df_cal[tab_features].copy()
-X_cal_unit["Exposure"] = 1.0
-
-clf_cal = TabPFNClassifier(n_estimators=N_ESTIMATORS, ignore_pretraining_limits=True)
-clf_cal.fit(X_fit, (df_fit["ClaimAmount"] > 0).astype(int))
-p_claim_cal = clf_cal.predict_proba(X_cal_unit)[:, list(clf_cal.classes_).index(1)]
-
-pos_fit = (df_fit["ClaimAmount"] > 0).values
-reg_cal = TabPFNRegressor(
-    n_estimators=N_ESTIMATORS, ignore_pretraining_limits=True,
-    inference_config={"REGRESSION_Y_PREPROCESS_TRANSFORMS": ("1_plus_log",)},
-)
-reg_cal.fit(X_fit[pos_fit], df_fit.loc[pos_fit, "ClaimAmount"])
-severity_cal = reg_cal.predict(X_cal_unit)   # mean; plain predict avoids the full-output row cap
-
-# One constant: actual claim cost / predicted cost on the held-out slice (exposure-weighted).
-pp_cal = p_claim_cal * severity_cal
-c = df_cal["ClaimAmount"].sum() / (pp_cal * df_cal["Exposure"]).sum()
-
-pp_tabpfn_recal = c * pp_tabpfn                    # constant scaling: Gini unchanged
-
-bal_before = (pp_tabpfn * weight).sum() / (pp_true * weight).sum()
-bal_after = (pp_tabpfn_recal * weight).sum() / (pp_true * weight).sum()
-print(f"rescale factor c = {c:.3f}")
-print(f"portfolio balance (predicted / actual): {bal_before:.3f} -> {bal_after:.3f}")
-scores(pp_tabpfn_recal)
-```
-
-```console
-rescale factor c = 1.123
-portfolio balance (predicted / actual): 0.828 -> 0.930
-{'Gini (exposure)  up': 0.33475998106700655,
- 'D2 (Tweedie 1.9)  up': 0.012591599713535961,
- 'Tweedie dev 1.9  down': 33.917547949405126,
- 'Tweedie dev 1.5  down': 76.26418601976408}
-```
-
-The rescale is easiest to see decile by decile: bin the test policies by predicted premium and plot
-the predicted premium (x) against the actual claim cost (y) in each bin. **Before**, the low-premium
-deciles sit *above* the diagonal — actual cost exceeds what the model charged, i.e. under-pricing —
-while the high-premium deciles are already close to it; **after** the single constant factor the
-whole curve shifts toward the diagonal, although some decile-level miscalibration remains. The GLM is drawn faintly in both panels for reference, and
-the ranking is identical between them — only the level moves.
-
-```python
-from matplotlib.ticker import ScalarFormatter, NullFormatter, LogLocator
-
-
-def decile_calibration(pred, n_bins=10):
-    order = np.argsort(pred)
-    exp = weight[order]
-    edges = np.searchsorted(np.cumsum(exp) / exp.sum(), np.linspace(0, 1, n_bins + 1)[1:-1])
-    pm, tm = [], []
-    for g in np.split(order, edges):
-        pm.append(np.average(pred[g], weights=weight[g]))
-        tm.append(np.average(pp_true[g], weights=weight[g]))
-    return np.clip(pm, 1e-1, None), np.clip(tm, 1e-1, None)
-
-panels = [("Before rescaling", pp_tabpfn, "#c0504d"),
-          (f"After rescaling (x{c:.2f})", pp_tabpfn_recal, "#f79646")]
-gpm, gtm = decile_calibration(pp_glm_product)            # GLM reference, drawn in both panels
-curves = {t: decile_calibration(pred) for t, pred, _ in panels}
-allv = np.concatenate([gpm, gtm, *[v for pr in curves.values() for v in pr]])
-lo, hi = allv.min(), allv.max()
-
-fig, axes = plt.subplots(1, 2, figsize=(11, 4.6), sharex=True, sharey=True)
-for ax, (title, _, color) in zip(axes, panels):
-    pm, tm = curves[title]
-    ax.plot([lo, hi], [lo, hi], "--", color="grey", lw=1, label="perfect calibration")
-    ax.plot(gpm, gtm, "o-", color="#4f81bd", lw=1.5, ms=4, alpha=0.5, label="GLM (reference)")
-    ax.plot(pm, tm, "o-", color=color, lw=2, ms=5, label="TabPFN two-stage")
-    ax.set(xscale="log", yscale="log", title=title,
-           xlabel="predicted pure premium (decile mean)")
-    # Adaptive 1-2-5 decade ticks with plain-number labels; suppress crowded minor labels.
-    for axis in (ax.xaxis, ax.yaxis):
-        axis.set_major_locator(LogLocator(base=10, subs=(1, 2, 5)))
-        axis.set_major_formatter(ScalarFormatter())
-        axis.set_minor_formatter(NullFormatter())
-    ax.grid(ls=":", alpha=0.4)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.legend(frameon=False, fontsize=8, loc="upper left")
-axes[0].set_ylabel("actual pure premium (decile mean)")
-fig.suptitle("Decile calibration: points above the diagonal = under-pricing")
-plt.tight_layout()
-plt.show()
-```
-
-![Optional: matching the GLM on calibration](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/insurance_claim_modeling/plot-03.png)
 
 ## Results
 
-All five models side by side, then the **Lorenz curves** for the ranking view (calibration was
-covered in the section above).
+The first check on a pricing model is its price level. Pricing teams correct the level with one **off-balance factor**: actual cost over predicted cost on held-out policies. We compute it on the calibration set for every model. The factor scales all premiums of a model alike, so it does not change the ranking.
 
 ```python
-table = pd.DataFrame({
-    "GLM Tweedie(1.9)": scores(pp_glm_tweedie),
-    "GLM Poisson x Gamma": scores(pp_glm_product),
-    "TabPFN single-stage": scores(pp_tabpfn_single),
-    "TabPFN two-stage": scores(pp_tabpfn),
-    "TabPFN two-stage recal.": scores(pp_tabpfn_recal),
-})
-table.round(4)
+calibrated, rows = {}, {}
+for name, premium in premiums.items():
+    factor = 1 / price_level(cal, premium)
+    calibrated[name] = factor * premium
+    rows[name] = {
+        "Gini": gini(test, premium),
+        "Off-balance factor": factor,
+        "Price level": price_level(test, calibrated[name]),
+        "Tweedie deviance": deviance(test, calibrated[name]),
+    }
+results = pd.DataFrame(rows).T
+results.round(3)
 ```
 
 ```console
-                       GLM Tweedie(1.9)  GLM Poisson x Gamma  \
-Gini (exposure)  up              0.2883               0.3057
-D2 (Tweedie 1.9)  up             0.0137               0.0146
-Tweedie dev 1.9  down           33.8783              33.8491
-Tweedie dev 1.5  down           76.4087              76.1650
-
-                       TabPFN single-stage  TabPFN two-stage  \
-Gini (exposure)  up                 0.3484            0.3348
-D2 (Tweedie 1.9)  up                0.0115            0.0088
-Tweedie dev 1.9  down              33.9563           34.0479
-Tweedie dev 1.5  down              77.0264           76.8858
-
-                       TabPFN two-stage recal.
-Gini (exposure)  up                     0.3348
-D2 (Tweedie 1.9)  up                    0.0126
-Tweedie dev 1.9  down                  33.9175
-Tweedie dev 1.5  down                  76.2642
+           Gini  Off-balance factor  Price level  Tweedie deviance
+GLM       0.257               0.998        0.887            82.334
+GBM       0.287               1.062        0.886            81.242
+TabPFN-4  0.293               0.749        0.887            80.852
 ```
 
-**Lorenz curves.** Policies are sorted safest → riskiest by predicted premium; we plot the cumulative
-share of *actual* claim cost against the cumulative share of exposure. A lower, more bowed curve means
-better risk separation. Two reference lines frame it: **random** (the diagonal) and the **oracle**
-(sorted by realized losses — Gini ~0.98, not 1.0, because claim-bearing policies still occupy a few
-percent of the exposure axis). No expected-risk model can reach the oracle: realized claims are mostly
-luck, and a model can only rank who is riskier *on average*. The recalibrated two-stage curve overlays
-the uncalibrated one exactly — constant rescaling never reorders a single policy.
+- **Ranking:** TabPFN-4 has the highest Gini: 0.293, against 0.287 for the GBM and 0.257 for the GLM.
+- **Price level:** this is the weak point of TabPFN-4 on this data. Its factor is 0.749, so its raw prices are about a third too high. The GLM needs no correction (0.998) and the GBM a small one (1.062).
+- **After the factor,** every model prices the test policies about 11% too low (price level 0.89). The held-out policies happened to cost more than the others; on this dataset a few large claims can do that.
+- **Overall:** after the factor, TabPFN-4 has the lowest Tweedie deviance.
+
+A few costly policies can move both scores, so we check whether each lead is more than chance. We draw the test policies again with replacement 200 times, and on every draw we compare the Gini and the Tweedie deviance of TabPFN-4 with those of each baseline.
 
 ```python
-fig, ax = plt.subplots(figsize=(6.2, 6.2))
-curves = [
-    ("GLM Tweedie(1.9)", pp_glm_tweedie, "#9bbb59", "-"),
-    ("GLM Poisson x Gamma", pp_glm_product, "#4f81bd", "-"),
-    ("TabPFN single-stage", pp_tabpfn_single, "#8064a2", "-"),
-    ("TabPFN two-stage", pp_tabpfn, "#c0504d", "-"),
-    # Constant rescaling preserves the ordering, so this overlays two-stage exactly.
-    ("TabPFN two-stage recal.", pp_tabpfn_recal, "#f79646", ":"),
-]
-for label, pred, color, ls in curves:
-    order = np.argsort(pred)
-    exp = weight[order]
-    claim = pp_true[order] * exp
-    cx = np.insert(np.cumsum(exp) / exp.sum(), 0, 0)
-    cy = np.insert(np.cumsum(claim) / claim.sum(), 0, 0)
-    ax.plot(cx, cy, color=color, lw=2, ls=ls,
-            label=f"{label}  (Gini={gini_exposure(pp_true, pred, weight):.3f})")
-
-order = np.argsort(pp_true)                          # oracle
-exp = weight[order]; claim = pp_true[order] * exp
-ax.plot(np.insert(np.cumsum(exp) / exp.sum(), 0, 0),
-        np.insert(np.cumsum(claim) / claim.sum(), 0, 0),
-        "--", color="grey", label=f"oracle (Gini={gini_exposure(pp_true, pp_true, weight):.3f})")
-ax.plot([0, 1], [0, 1], color="black", lw=1, label="random")
-
-ax.set_xlabel("cumulative share of exposure (policies ordered safest -> riskiest)")
-ax.set_ylabel("cumulative share of claim amount")
-ax.set_title("Lorenz curves: risk ranking / lift (lower curve = better separation)")
-ax.legend(loc="upper left", fontsize=9)
-plt.tight_layout()
-plt.show()
+rng = np.random.default_rng(0)
+draws = [rng.choice(test, size=len(test)) for _ in range(200)]
+for other in ["GLM", "GBM"]:
+    leads = [[gini(draw, premiums["TabPFN-4"]) - gini(draw, premiums[other]),
+              deviance(draw, calibrated["TabPFN-4"]) - deviance(draw, calibrated[other])] for draw in draws]
+    low, high = np.quantile(leads, [0.025, 0.975], axis=0)
+    for score, lower, upper in zip(["Gini", "Tweedie deviance"], low, high):
+        print(f"TabPFN-4 minus {other}, {score}: {results[score]['TabPFN-4'] - results[score][other]:+.3f} "
+              f"(95% interval {lower:+.3f} to {upper:+.3f})")
 ```
 
-![Results](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/insurance_claim_modeling/plot-04.png)
+```console
+TabPFN-4 minus GLM, Gini: +0.037 (95% interval +0.019 to +0.053)
+TabPFN-4 minus GLM, Tweedie deviance: -1.482 (95% interval -2.127 to -0.883)
+TabPFN-4 minus GBM, Gini: +0.006 (95% interval -0.015 to +0.024)
+TabPFN-4 minus GBM, Tweedie deviance: -0.390 (95% interval -0.910 to +0.012)
+```
+
+Against the GLM both 95% intervals exclude zero: TabPFN-4 is clearly ahead on ranking and on deviance. Against the GBM both intervals include zero, so on this dataset TabPFN-4 and gradient boosting are level.
+
+Two charts show what is behind the numbers. Both use the test policies and the premiums after the off-balance factor. In both, the policies are sorted and cut into ten equal groups (deciles), and each point is the average of one group.
+
+- **Left:** a *lift chart* for TabPFN-4. The policies are sorted by their TabPFN-4 premium. A good model does two things here: its line rises steeply, because it separates cheap policies from costly ones, and it stays close to the actual cost.
+- **Right:** a *double lift chart*, the standard way to compare a new pricing model with the current one, here the GLM. The policies are sorted by the TabPFN-4 premium divided by the GLM premium. In group 1 TabPFN-4 asks much less than the GLM, in group 10 much more. The black line is what the policies cost.
+
+```python
+GROUPS = np.arange(1, 11)
+
+
+def ten_groups(values):
+    # The test policies in ten equal groups, lowest `values` first.
+    return np.array_split(test[np.argsort(values[test], kind="stable")], 10)
+
+
+def per_year(values, groups):
+    return np.array([values[group].sum() / years[group].sum() for group in groups])
+
+
+spread = []
+for name, premium in calibrated.items():
+    groups = ten_groups(premium)
+    actual_over_predicted = per_year(cost, groups) / per_year(premium * years, groups)
+    spread.append(f"{name} {actual_over_predicted.min():.2f} to {actual_over_predicted.max():.2f}")
+
+fig, (left, right) = plt.subplots(1, 2, figsize=(14, 4.5))
+groups = ten_groups(calibrated["TabPFN-4"])
+lift = {"Actual": per_year(cost, groups), "TabPFN-4": per_year(calibrated["TabPFN-4"] * years, groups)}
+for name, values in lift.items():
+    left.plot(GROUPS, values, marker="o", color=COLORS[name], label=name)
+left.set(title="TabPFN-4 premium against actual cost", xlabel="Test policies in ten equal groups, lowest TabPFN-4 premium first",
+         ylabel="Claim cost per year of cover", xticks=GROUPS, ylim=(0, None))
+left.legend()
+
+groups = ten_groups(calibrated["TabPFN-4"] / calibrated["GLM"])
+lines = {"Actual": per_year(cost, groups), "TabPFN-4": per_year(calibrated["TabPFN-4"] * years, groups),
+         "GLM": per_year(calibrated["GLM"] * years, groups)}
+for name, values in lines.items():
+    right.plot(GROUPS, values, marker="o", color=COLORS[name], label=name)
+right.set(title="Where TabPFN-4 and the GLM disagree", ylabel="Claim cost per year of cover", xticks=GROUPS,
+          xlabel="Test policies in ten equal groups, sorted by TabPFN-4 premium / GLM premium")
+right.set_xticklabels(["1\nTabPFN-4\nasks less", *GROUPS[1:-1], "10\nTabPFN-4\nasks more"])
+right.legend(loc="upper center")
+plt.show()
+
+print("Actual / predicted over the ten groups: " + ", ".join(spread))
+print(f"Lift chart: actual cost of {lift['Actual'][0]:.0f} in group 1 and {lift['Actual'][-1]:.0f} in group 10")
+for group in (0, 9):
+    print(f"Double lift, group {group + 1}: " + ", ".join(f"{name} {values[group]:.0f}" for name, values in lines.items()))
+print("Double lift, mean gap to actual cost over the ten groups: "
+      + ", ".join(f"{name} {np.abs(values - lines['Actual']).mean():.0f}" for name, values in lines.items() if name != "Actual"))
+```
+
+```console
+Actual / predicted over the ten groups: GLM 0.91 to 1.52, GBM 0.74 to 1.55, TabPFN-4 0.95 to 1.28
+Lift chart: actual cost of 82 in group 1 and 494 in group 10
+Double lift, group 1: Actual 113, TabPFN-4 143, GLM 240
+Double lift, group 10: Actual 363, TabPFN-4 304, GLM 171
+Double lift, mean gap to actual cost over the ten groups: TabPFN-4 26, GLM 50
+```
+
+![Results](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/insurance_claim_modeling/plot-02.png)
+
+On the left, the TabPFN-4 premium follows the actual cost over the whole range: from 82 per year of cover in group 1 to 494 in group 10, six times as much. It sits a little below the actual cost in most groups, because the test policies cost more than the others. Actual over predicted cost stays between 0.95 and 1.28 in the ten groups. That is the narrowest range of the three models; the first printed line has all three.
+
+On the right, the actual cost follows TabPFN-4 where the two models disagree:
+
+- **Group 10:** TabPFN-4 asks 304 and the GLM 171. The policies cost 363.
+- **Group 1:** TabPFN-4 asks 143 and the GLM 240. The policies cost 113.
+- **All ten groups:** TabPFN-4 is 26 away from the actual cost on average, the GLM 50.
+
+An insurer that prices with the GLM charges group 1 too much and group 10 too little.
 
 ## Takeaways
 
-- **Better ranking, zero feature engineering.** From the raw 9-column dataframe — strings and all, one
-  `.fit()` / `.predict()` — TabPFN reaches Gini ~0.34 vs ~0.31 for the best GLM. The GLM needed a
-  hand-built 75-column design matrix (binning, one-hot, log-scaling) and several modeling choices to
-  get there.
-- **A rich conditional cost distribution per policy.** Given a positive claim amount, TabPFN gives
-  the conditional mean and quantiles with a shape that varies per policy; the Gamma benchmark has a
-  constant-CV distribution.
-- **Calibration is a simple adjustment away.** Out of the box TabPFN under-prices the portfolio. A
-  single factor estimated on held-out training data improves the balance from ~0.83 to ~0.93 and
-  brings Tweedie deviance close to the GLMs, while provably leaving the ranking untouched.
-- **The two-stage split is optional for accuracy, essential for the distribution.** With the log
-  target transform, a single regressor matches or slightly beats occurrence × conditional aggregate
-  cost on both Gini and calibration. The decomposition is what gives you a per-policy conditional
-  cost distribution and quantiles.
-- **Match the metric to the question.** Judge *ranking* with the exposure-weighted Gini (the headline
-  for pricing) and *calibration* with Tweedie deviance / D² and the decile chart. MAE and RMSE are
-  actively misleading on a 96%-zero, heavy-tailed target.
+- **Level with gradient boosting, ahead of the GLM.** On the standard public claims dataset, TabPFN-4 ranks risk as well as a tuned GBM and clearly better than the GLM.
+- **No feature engineering, no target transform, no tuning.** One `fit` call on the raw table, with `presets="zero_inflated"` and the policy length as `sample_weight`. The GLM needs an 82-column design matrix, and both baselines need a grid search.
+- **Keep exposure out of the features.** Use it twice instead: divide the cost by it to get the target, and pass it as the sample weight. On this data short policies cost far more per year, so a model that ignores exposure prices everyone too high.
+- **Correct the price level.** The raw prices of TabPFN-4 are about a third too high here. One off-balance factor from held-out policies fixes that, and after it TabPFN-4 has the lowest deviance and the most even prices across the ten groups.
+- **Adapt it.** This is one portfolio and one split, so repeat the test on your own data: replace the two tables and the two column lists. A production tariff also models each coverage on its own, prices the capped large losses and has to explain its prices. For the last point, see the [interpretability cookbook](https://docs.priorlabs.ai/cookbook/interpret_results).
