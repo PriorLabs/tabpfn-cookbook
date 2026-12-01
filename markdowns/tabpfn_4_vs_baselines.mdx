@@ -47,10 +47,10 @@ We use the [Covertype](https://archive.ics.uci.edu/dataset/31/covertype) dataset
 
 ## Client setup
 
-Create an API key on the [TabPFN platform](https://platform.priorlabs.ai/account/api-keys) and set the `TABPFN_TOKEN` environment variable before starting Jupyter. On Colab, store it as a secret named `TABPFN_TOKEN` using the key icon in the sidebar. TabPFN-4 needs `tabpfn-client` 0.11.1 or newer.
+Create an API key on the [TabPFN platform](https://platform.priorlabs.ai/account/api-keys) and set the `TABPFN_TOKEN` environment variable before starting Jupyter. On Colab, store it as a secret named `TABPFN_TOKEN` using the key icon in the sidebar. TabPFN-4 needs `tabpfn-client` 0.11.2.
 
 ```python
-%pip install -q "tabpfn-client>=0.11.1" xgboost scikit-learn matplotlib pandas
+%pip install -q tabpfn-client==0.11.2 xgboost scikit-learn matplotlib pandas
 ```
 
 ```python
