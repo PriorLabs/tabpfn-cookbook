@@ -1,10 +1,9 @@
 ---
-title: Pretrain a Simplified NanoTabPFN from Scratch
-description: Pretrain a tiny TabPFN-style model from scratch in 10 seconds, first
-  on synthetic classification datasets with a linear decision boundary, then on slightly
-  more complex datasets whose decision boundaries are lines plus sine waves. Then
-  scale up to build a much better model in 5 minutes on a CPU
-icon: flask
+title: 'See How TabPFN Learns: Pretraining in 2D'
+description: Pretrain a tiny TabPFN-style model on simple 2D tables with line and
+  sine-wave boundaries, watch its predictions sharpen, and compare it with logistic
+  regression and random forest.
+icon: chalkboard-user
 cookbookTags:
 - teaching
 - pretraining
@@ -33,7 +32,7 @@ colab_url: https://colab.research.google.com/github/PriorLabs/tabpfn-cookbook/bl
 {/* cookbook-colab:end process_markdown.py */}
 </div>
 {/* cookbook-meta:end process_markdown.py */}
-*Watch a tiny TabPFN learn in-context prediction from synthetic tables alone.*
+*Pretrain a tiny model in seconds and watch it learn decision boundaries it has never seen.*
 
 This cookbook is fully self-contained and made for teaching: it builds a tiny tabular foundation model, using the TabPFN-2-style architecture of nanoTabPFN and simpler synthetic pretraining data.
 
@@ -514,3 +513,7 @@ large, wave prior     0.965       0.920              0.885  0.923
 logistic regression   0.950       0.750              0.725  0.808
 random forest         0.905       0.825              0.760  0.830
 ```
+
+## Next steps
+
+Ready for real data? Continue with [Pretrain a Tabular Foundation Model from Scratch](https://docs.priorlabs.ai/cookbook/pretrain_nanotabpfn), which uses a richer random-network prior and evaluates zero-shot on real datasets.
