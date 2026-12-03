@@ -82,7 +82,6 @@ We use the heart-statlog dataset. Interpretability is only as clear as the featu
 *Mapping column names and codes to human-readable labels.*
 
 ```python
-# @title
 RENAME = {
     "age": "Age",
     "sex": "Sex",
@@ -207,7 +206,6 @@ Partial dependence for: ['Blocked vessels', 'Max heart rate', 'Cholesterol', 'ST
 Global views aside, clinicians reason about individuals. Starting from the population base rate, a waterfall plot shows exactly which features moved a single patient's predicted risk up or down. We look at the highest-risk, lowest-risk, and a borderline patient.
 
 ```python
-# @title
 p = sv.values.sum(1) + sv.base_values
 idx_high = int(np.argmax(p)) # Highest risk patient
 idx_low = int(np.argmin(p)) # Lowest risk patient

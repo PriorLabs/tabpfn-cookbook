@@ -66,6 +66,7 @@ VISUAL_MARKDOWN_REF_RE = re.compile(
 RELATIVE_VISUAL_REF_RE = re.compile(r"\]\(\.\./visuals/([^)]+)\)")
 
 ATTACHMENT_REF_RE = re.compile(r"\]\(attachment:([^)]+)\)")
+COLAB_TITLE_LINE = re.compile(r"^[ \t]*#[ \t]*@title\b.*(?:\n|$)", re.MULTILINE)
 
 
 def parse_args() -> argparse.Namespace:
@@ -287,7 +288,8 @@ def notebook_to_mdx(notebook: dict, *, slug: str) -> str:
             continue
 
         if cell_type == "code":
-            code = cell_source(cell).rstrip("\n")
+            # Colab form titles ("# @title ...") only matter in Colab; drop them from the docs.
+            code = COLAB_TITLE_LINE.sub("", cell_source(cell)).strip("\n")
             if code:
                 body_parts.append(f"```python\n{code}\n```")
                 output_text = extract_cell_output(cell)
