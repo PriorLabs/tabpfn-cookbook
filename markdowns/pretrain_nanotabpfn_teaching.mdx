@@ -79,6 +79,7 @@ torch.manual_seed(42)
 These helpers pick the device, define three fixed test datasets that the model never sees in pretraining (a **line**, a slow **sine wave** and a **sine + fast wave** boundary, each with 40 labeled and 200 hold-out points), and plot and score predictions. They are not part of TabPFN itself, so feel free to skip ahead.
 
 ```python
+# @title Plotting and evaluation helpers
 import matplotlib.pyplot as plt
 import numpy as np
 from sklearn.ensemble import RandomForestClassifier
