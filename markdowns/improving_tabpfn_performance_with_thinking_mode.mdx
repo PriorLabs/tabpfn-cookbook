@@ -84,7 +84,6 @@ SEED = 0
 `diamonds` is already easy for TabPFN (R² above 0.98); `house_sales` has more headroom. A single loader handles OpenML's mixed categorical/numeric frames: categoricals are ordinal-encoded and missing values are filled.
 
 ```python
-# @title
 def load_openml_regression(data_id):
     """Fetch an OpenML regression frame and return (X, y) as numpy.
     Categoricals are ordinal-encoded and missing values filled."""
@@ -119,7 +118,6 @@ def load_house_sales():
 `build_regressor` returns the hosted API client (every fit runs on it). `score_reg` reports RMSE, MAE and R² side by side.
 
 ```python
-# @title
 def build_regressor(**kwargs):
     """All fits run on the hosted API client (thinking mode is API only)."""
     return TabPFNRegressor(random_state=SEED, **kwargs)
@@ -157,7 +155,6 @@ model = TabPFNRegressor(thinking_effort="high")
 > Thinking runs an optimization over the training set at fit time, so a fit takes minutes rather than seconds and grows with the number of rows and features: about 7 minutes on diamonds (40,000 training rows) and 3 minutes on house sales (16,000) in this notebook. The cost is paid once at fit time; prediction speed is unchanged.
 
 ```python
-# @title
 def thinking_kwargs(effort="high", metric=None):
     """Thinking mode: TabPFN-3-Thinking spends extra compute at fit time for better
     predictions. metric is one of rmse, mae for regression."""
@@ -174,7 +171,6 @@ def thinking_kwargs(effort="high", metric=None):
 `run` fits a configuration on the client and scores it; `make_results_df` adds a column with the percentage RMSE reduction against the baseline.
 
 ```python
-# @title
 def run(name, Xtr, Xte, ytr, yte, model_kwargs=None):
     """Fit a client regressor with the given kwargs and score it."""
     model_kwargs = model_kwargs or {}
@@ -288,7 +284,6 @@ thinking high (rmse)             1.626
 ```
 
 ```python
-# @title
 fig, ax = plt.subplots(figsize=(8, 4))
 colors = ["#d0d0d0" if c == "baseline" else "#7B1FA2" for c in df_dia["config"]]
 ax.barh(df_dia["config"], df_dia["rmse"], color=colors)
@@ -378,7 +373,6 @@ thinking high (rmse)            1.5306
 ```
 
 ```python
-# @title
 fig, ax = plt.subplots(figsize=(8, 4))
 colors = ["#d0d0d0" if c == "baseline" else "#7B1FA2" for c in df_hs["config"]]
 ax.barh(df_hs["config"], df_hs["rmse"], color=colors)

@@ -208,7 +208,6 @@ full_preds = reg.predict(X_test, output_type="full")
 The band widens where the model is less certain, including the extrapolation region past the training data.
 
 ```python
-# @title
 q10 = full_preds["quantiles"][0]
 q90 = full_preds["quantiles"][-1]
 
