@@ -55,7 +55,7 @@ def predict_context(train, query, columns):
     global _completed_contexts
     def cache_path(namespace):
         digest = _hashlib.sha256(namespace.encode())
-        digest.update(_metadata.version('tabpfn').encode())
+        digest.update(_metadata.version('tabpfn-client').encode())
         digest.update('|'.join(columns).encode())
         for frame in [train[columns + ['sales']], query[columns]]:
             digest.update(pd.util.hash_pandas_object(frame, index=True).values.tobytes())
@@ -66,7 +66,15 @@ def predict_context(train, query, columns):
     if cached is not None:
         values, stats = _pickle.loads(cached.read_bytes())
     else:
-        values, stats = _uncached_predict_context(train, query, columns)
+        for _attempt in range(10):
+            try:
+                values, stats = _uncached_predict_context(train, query, columns)
+                break
+            except Exception as _error:
+                if '429' not in str(_error) or _attempt == 9:
+                    raise
+                print(f'Rate limited, retrying in 30 s: {_error}', flush=True)
+                time.sleep(30)
     if not path.exists():
         partial = path.with_suffix('.tmp')
         partial.write_bytes(_pickle.dumps((values, stats)))
@@ -91,14 +99,12 @@ for _name in ['predictions', 'timings', 'leaderboard', 'pooling_summary', 'date_
     globals()[_name].to_csv(_artifacts / f'{_name}.csv', index=_name == 'pooling_summary')
 _manifest = {
     'finished_utc': datetime.now(timezone.utc).isoformat(),
-    'gpu': torch.cuda.get_device_name(), 'cpu_threads': torch.get_num_threads(),
-    'allocated_cpus': int(_os.environ.get('SLURM_CPUS_PER_TASK', torch.get_num_threads())),
+    'allocated_cpus': int(_os.environ.get('SLURM_CPUS_PER_TASK', _os.cpu_count())),
     'slurm_job_id': _os.environ.get('SLURM_JOB_ID'), 'partition': _os.environ.get('SLURM_JOB_PARTITION'),
-    'packages': {name: _metadata.version(name) for name in ['tabpfn', 'torch', 'numpy', 'pandas', 'scikit-learn']},
-    'model_version': 'v3.5', 'seed': 42,
+    'packages': {name: _metadata.version(name) for name in ['tabpfn-client', 'numpy', 'pandas', 'scikit-learn']},
+    'model_version': 'v4', 'seed': 42,
     'origins': [str(x.date()) for x in TEST_ORIGINS], 'horizons': H,
     'fits': len(timings), 'code_sha256': EXECUTION_CODE_HASH,
-    'ensemble_members': sorted(timings.ensemble_members.unique().astype(int).tolist()),
     'data_sha256': _hashlib.sha256(panel_path.read_bytes()).hexdigest(),
 }
 (_artifacts / 'execution.json').write_text(_json.dumps(_manifest, indent=2))
@@ -107,7 +113,7 @@ print(_json.dumps(_manifest, indent=2))
 notebook.cells.append(export)
 
 def started(cell, cell_index, **kwargs):
-    print(f'Cell {cell_index}: {cell.source.splitlines()[0][:100]}', flush=True)
+    print(f'Cell {cell_index}: {(cell.source.splitlines() or [""])[0][:100]}', flush=True)
 
 def finished(cell, cell_index, **kwargs):
     nbformat.write(notebook, output)
@@ -130,8 +136,7 @@ for cell in notebook.cells:
         cell.metadata['tags'].remove('skip-execution')
 manifest = json.loads((RUN / 'execution.json').read_text())
 notebook.metadata['cookbook_execution'] = {
-    'code_sha256': code_hash, 'model_version': 'v3.5',
-    'packages': manifest['packages'], 'gpu': manifest['gpu'],
-    'allocated_cpus': manifest['allocated_cpus'], 'torch_threads': manifest['cpu_threads']}
+    'code_sha256': code_hash, 'model_version': 'v4',
+    'packages': manifest['packages'], 'allocated_cpus': manifest['allocated_cpus']}
 nbformat.write(notebook, SOURCE)
 print(f'Promoted executed notebook: {SOURCE}', flush=True)

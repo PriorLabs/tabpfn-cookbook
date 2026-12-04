@@ -20,7 +20,7 @@ namespace={}
 for cell in nb['cells']:
     if set(cell['metadata'].get('tags',[])) & {'data-imports','data-preparation'}:
         exec(''.join(cell['source']),namespace)
-manifest={'packages':{n:im.version(n) for n in ['tabpfn','torch','numpy','pandas','scikit-learn','nbclient']},
+manifest={'packages':{n:im.version(n) for n in ['tabpfn-client','numpy','pandas','scikit-learn','nbclient']},
           'data_sha256':hashlib.sha256(namespace['panel_path'].read_bytes()).hexdigest(),
           'dataset_revision':'1ac138dfdfafc520bc29831e73373954b1b7bc05'}
 (root/'.benchmark-results/preparation.json').write_text(json.dumps(manifest,indent=2))
