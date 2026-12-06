@@ -67,7 +67,7 @@ torch.manual_seed(42)
 ```
 
 ```console
-<torch._C.Generator at 0x10cb1b850>
+<torch._C.Generator at 0x10c703850>
 ```
 
 ### Plotting and evaluation helpers
@@ -77,117 +77,178 @@ These helpers pick the device, define three fixed test datasets that the model n
 ```python
 import matplotlib.pyplot as plt
 import numpy as np
+import torch
+import torch.nn.functional as F
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score
+from sklearn.model_selection import train_test_split
+
+# must match the noise level of the prior in the notebook
+NOISE_STD = 0.1
 
 device = ("cuda" if torch.cuda.is_available()
           else "mps" if torch.backends.mps.is_available() else "cpu")
-print("device:", device)
 
-# Three fixed test datasets, never seen in pretraining: 40 labeled + 200 hold-out points each.
-TEST_BOUNDARIES = {
-    "line": lambda t: 0.2 - 0.3 * t,
-    "sine wave": lambda t: 1.0 + 0.5 * t + 1.5 * torch.sin(1.5 * t),
-    "sine + fast wave": lambda t: -0.5 + 0.5 * t + 1.2 * torch.sin(4 * t),
+
+# ------------------------------------------------- in-context inference
+@torch.no_grad()
+def predict_proba(model, X_train, y_train, X_test):
+    '''One forward pass on one table (labeled rows + test rows).
+    Returns P(class 1) for every test row.'''
+    model.eval()
+
+    def as_batch(a):  # a batch of one table
+        return torch.tensor(
+            a, dtype=torch.float32, device=device).unsqueeze(0)
+
+    logits = model(as_batch(X_train), as_batch(y_train),
+                   as_batch(X_test)).squeeze(0)
+    model.train()
+    return F.softmax(logits, dim=-1)[:, 1].cpu().numpy()
+
+
+# ------------------------------------------------------ evaluation data
+# name: (intercept a, slope b, amplitude A, frequency w, phase phi)
+# of the class boundary
+EVAL_FUNCTIONS = {
+    "line": (0.0, -0.3, 0.0, 0.0, 0.0),
+    "sine wave": (1.0, 0.3, 1.5, 2.0, 0.0),
+    "sine + fast wave": (-1.0, 0.5, 1.0, 4.0, 1.0),
 }
 
 
-def make_test_set(boundary, n_train=40, n_test=200, seed=0):
-    gen = torch.Generator().manual_seed(seed)
-    x1 = 4 * torch.rand(n_train + n_test, generator=gen) - 2  # x1 ~ U(-2, 2)
-    x2 = boundary(x1) + torch.randn(n_train + n_test, generator=gen)
-    x, y = torch.stack([x1, x2], dim=-1), (x2 > boundary(x1)).float()
-    return x[:n_train], y[:n_train], x[n_train:], y[n_train:]
+def wave_function(x, a, b, amp, w, phi):
+    return a + b * x + amp * np.sin(w * x + phi)
 
 
-TEST_SETS = {name: make_test_set(f, seed=i)
-             for i, (name, f) in enumerate(TEST_BOUNDARIES.items())}
+def load_eval_datasets(num_train=40, num_test=200, seed=42):
+    '''Three fixed 2-d datasets: class 1 above a boundary x2 = f(x1)
+    (a line, or a line plus a sine), class 0 below it.'''
+    rng = np.random.RandomState(seed)
+    datasets = {}
+    for name, params in EVAL_FUNCTIONS.items():
+        n = num_train + num_test
+        x1 = rng.uniform(-2, 2, n)
+        boundary = wave_function(x1, *params)
+        # points spread around the boundary
+        x2 = boundary + rng.randn(n)
+        y = (x2 + NOISE_STD * rng.randn(n) > boundary).astype(int)
+        datasets[name] = train_test_split(
+            np.stack([x1, x2], 1), y, train_size=num_train,
+            test_size=num_test, random_state=seed, stratify=y)
+    return datasets
 
 
-@torch.no_grad()
-def predict_proba(model, x_train, y_train, x_test):
-    '''P(class 1) for every test row, from a single forward pass.'''
-    logits = model(x_train[None].to(device), y_train[None].to(device),
-                   x_test[None].to(device))
-    return logits.softmax(-1)[0, :, 1].cpu()
+EVAL_DATASETS = load_eval_datasets()
 
 
-def accuracies(model):
-    return {name: ((predict_proba(model, xtr, ytr, xte) > 0.5).float() == yte)
-            .float().mean().item() for name, (xtr, ytr, xte, yte) in TEST_SETS.items()}
+def evaluate(predict_fn, datasets=EVAL_DATASETS):
+    '''Returns {dataset: accuracy} for any
+    predict_fn(X_train, y_train, X_test) -> P(class 1).'''
+    return {name: accuracy_score(
+                y_te, predict_fn(X_tr, y_tr, X_te) > 0.5)
+            for name, (X_tr, X_te, y_tr, y_te) in datasets.items()}
 
 
 def evaluate_model(model):
-    '''Mean hold-out accuracy over the three test datasets.'''
-    return float(np.mean(list(accuracies(model).values())))
+    '''Mean accuracy of the model over the three test datasets.'''
+    accs = evaluate(lambda X_tr, y_tr, X_te:
+                    predict_proba(model, X_tr, y_tr, X_te))
+    return float(np.mean(list(accs.values())))
 
 
-def _scatter(ax, x, y, size=30):
-    ax.scatter(*x[y == 1].T, c="red", edgecolors="white", s=size, label="class 1")
-    ax.scatter(*x[y == 0].T, c="blue", marker="x", s=size, label="class 0")
+def compare_with_baseline(models):
+    '''Prints the test accuracy per test dataset for each {name: model}
+    and for two baselines fitted on the labeled points.'''
+    predict_fns = {
+        name: (lambda X_tr, y_tr, X_te, m=model:
+               predict_proba(m, X_tr, y_tr, X_te))
+        for name, model in models.items()}
+    predict_fns["logistic regression"] = (
+        lambda X_tr, y_tr, X_te:
+        LogisticRegression().fit(X_tr, y_tr).predict_proba(X_te)[:, 1])
+    predict_fns["random forest"] = (
+        lambda X_tr, y_tr, X_te:
+        RandomForestClassifier(random_state=0)
+        .fit(X_tr, y_tr).predict_proba(X_te)[:, 1])
+    # narrow columns, so a row fits in the notebook without wrapping
+    widths = [len(d) + 3 for d in EVAL_DATASETS]
+    header = (f"{'accuracy':20s}"
+              + "".join(f"{d:>{w}s}"
+                        for d, w in zip(EVAL_DATASETS, widths))
+              + f"{'mean':>7s}")
+    print(header); print("-" * len(header))
+    for name, fn in predict_fns.items():
+        scores = [accuracy_score(y_te, fn(X_tr, y_tr, X_te) > 0.5)
+                  for X_tr, X_te, y_tr, y_te in EVAL_DATASETS.values()]
+        print(f"{name:20s}"
+              + "".join(f"{s:{w}.3f}" for s, w in zip(scores, widths))
+              + f"{np.mean(scores):7.3f}")
+
+
+# ---------------------------------------------------------------- plots
+# probability bands: white in the middle means "unsure"
+LEVELS = [0, 0.1, 0.25, 0.4, 0.6, 0.75, 0.9, 1]
+
+
+def _scatter_classes(ax, X, y, s=30):
+    ax.scatter(*X[y == 1].T, s=s, color="red", marker="o",
+               edgecolor="white", linewidth=0.5, label="class 1")
+    ax.scatter(*X[y == 0].T, s=s, color="blue", marker="x",
+               label="class 0")
 
 
 def plot_prior_samples(x, y, boundary):
-    '''One panel per synthetic table, with its true boundary dashed.'''
-    n = len(x)
-    lo, hi = x[..., 0].min(1).values[:, None], x[..., 0].max(1).values[:, None]
-    t = lo + (hi - lo) * torch.linspace(0, 1, 200)  # per-table x1 range
-    curves = boundary(t)
-    fig, axes = plt.subplots(1, n, figsize=(3.2 * n, 3.4))
-    for i, ax in enumerate(np.atleast_1d(axes)):
-        _scatter(ax, x[i], y[i], size=12)
-        ax.plot(t[i], curves[i], "k--", lw=1)
-        ax.set_ylim(x[i, :, 1].min() - 0.3, x[i, :, 1].max() + 0.3)
+    '''boundary: function mapping x1 values (1, num_points) to the
+    boundary of every table (n, num_points).'''
+    grid = torch.linspace(x[..., 0].min().item(),
+                          x[..., 0].max().item(), 300).unsqueeze(0)
+    curves = boundary(grid)
+    # one panel per table
+    fig, axes = plt.subplots(1, len(x), figsize=(3.2 * len(x), 3.4))
+    for i, ax in enumerate(axes):
+        lo, hi = x[i, :, 0].min().item(), x[i, :, 0].max().item()
+        # draw the curve only over the range of this table's points
+        inside = (grid[0] >= lo) & (grid[0] <= hi)
+        ax.plot(grid[0, inside], curves[i, inside], color="black",
+                linestyle="--", linewidth=1)
+        _scatter_classes(ax, x[i].numpy(), y[i].numpy().astype(int),
+                         s=15)
         ax.set_title(f"table {i}", fontsize=10)
         ax.set_xticks([]); ax.set_yticks([])
-    fig.suptitle("Synthetic tables sampled from the prior "
+    plt.suptitle("Synthetic tables sampled from the prior "
                  "(x1 vs x2, colored by class, dashed: boundary)")
     plt.tight_layout(); plt.show()
 
 
-def plot_predictions(model):
-    '''Predicted P(class 1) over the plane for each test dataset.'''
-    levels = [0, 0.1, 0.25, 0.4, 0.6, 0.75, 0.9, 1]
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4.5))
-    for ax, (name, (xtr, ytr, xte, yte)) in zip(axes, TEST_SETS.items()):
-        x_all = torch.cat([xtr, xte])
-        g1, g2 = torch.meshgrid(
-            torch.linspace(-2, 2, 150),
-            torch.linspace(x_all[:, 1].min() - 0.5, x_all[:, 1].max() + 0.5, 150),
-            indexing="xy")
-        grid = torch.stack([g1.ravel(), g2.ravel()], dim=-1)
-        p = predict_proba(model, xtr, ytr, grid).reshape(g1.shape)
-        cs = ax.contourf(g1, g2, p, levels=levels, cmap="RdBu_r", alpha=0.8)
-        t = torch.linspace(-2, 2, 200)
-        ax.plot(t, TEST_BOUNDARIES[name](t), "k--", lw=1, label="true boundary")
-        _scatter(ax, xtr, ytr)
-        ax.set_xlim(-2, 2); ax.set_ylim(g2.min(), g2.max())
+def plot_predictions(model, resolution=150):
+    '''P(class 1) on a grid, with the labeled points the model gets
+    as context and the true boundary.'''
+    fig, axes = plt.subplots(1, 3, figsize=(13, 4.2))
+    for ax, name in zip(axes, EVAL_DATASETS):
+        X_tr, X_te, y_tr, y_te = EVAL_DATASETS[name]
+        X_all = np.concatenate([X_tr, X_te])
+        g1, g2 = np.meshgrid(
+            np.linspace(-2, 2, resolution),
+            np.linspace(X_all[:, 1].min() - 0.5,
+                        X_all[:, 1].max() + 0.5, resolution))
+        grid = np.stack([g1.ravel(), g2.ravel()], 1)
+        p = predict_proba(model, X_tr, y_tr, grid).reshape(g1.shape)
+        cs = ax.contourf(g1, g2, p, levels=LEVELS, cmap="RdBu_r",
+                         alpha=0.8)
+        ax.plot(g1[0], wave_function(g1[0], *EVAL_FUNCTIONS[name]),
+                color="black", linestyle="--", linewidth=1,
+                label="true boundary")
+        _scatter_classes(ax, X_tr, y_tr)
         ax.set_title(name); ax.set_xlabel("x1")
     axes[0].set_ylabel("x2")
-    axes[0].legend(loc="lower right", fontsize=8)
-    fig.colorbar(cs, ax=axes, label="P(class 1)")
-    fig.suptitle(f"nanoTabPFN predicted class probabilities (white = unsure), "
-                 f"with the {len(xtr)} labeled points as context")
+    axes[0].legend(fontsize=8, loc="lower right")
+    fig.colorbar(cs, ax=axes, label="P(class 1)", shrink=0.9)
+    plt.suptitle("nanoTabPFN predicted class probabilities "
+                 "(white = unsure), "
+                 "with the 40 labeled points as context")
     plt.show()
-
-
-def compare_with_baseline(models):
-    '''Hold-out accuracy table: our models vs. two classic baselines.'''
-    rows = {name: accuracies(m) for name, m in models.items()}
-    for name, clf in [("logistic regression", LogisticRegression()),
-                      ("random forest", RandomForestClassifier(random_state=0))]:
-        rows[name] = {ds: clf.fit(xtr.numpy(), ytr.numpy()).score(xte.numpy(), yte.numpy())
-                      for ds, (xtr, ytr, xte, yte) in TEST_SETS.items()}
-    cols = list(TEST_SETS) + ["mean"]
-    print(f"{'accuracy':<20}" + "".join(f"{c:>{len(c) + 3}}" for c in cols))
-    print("-" * (20 + sum(len(c) + 3 for c in cols)))
-    for name, acc in rows.items():
-        vals = list(acc.values()) + [np.mean(list(acc.values()))]
-        print(f"{name:<20}" + "".join(f"{v:>{len(c) + 3}.3f}" for c, v in zip(cols, vals)))
-```
-
-```console
-device: mps
 ```
 
 ## 1. The prior: generating the datasets to pretrain on
@@ -293,10 +354,10 @@ class NanoTabPFN(nn.Module):
         # classes 0 / 1 enter as -1 / +1; unknown test labels as 0
         y = F.pad(2 * y_train - 1, (0, x_test.shape[1]))
         # embed every cell (one number) as a vector of length emb
-        x_emb = self.x_encoder(x.unsqueeze(-1))  # (B, rows, features, emb)
+        x_emb = self.x_encoder(x.unsqueeze(-1))  # (B, rows, feats, emb)
         # the label column: (B, rows, 1, emb)
         y_emb = self.y_encoder(y.unsqueeze(-1)).unsqueeze(2)
-        h = torch.cat([x_emb, y_emb], dim=2)  # the label: one more column
+        h = torch.cat([x_emb, y_emb], dim=2)  # label = one more column
         for layer in self.layers:
             h = layer(h, n_train)  # (B, rows, features + 1, emb)
         # class logits from the label cell of every test row
@@ -349,16 +410,16 @@ small_lines = train(
 ```
 
 ```console
-step   75 |  13.3s | loss  0.275 | test accuracy 0.810
-step  150 |  15.7s | loss  0.137 | test accuracy 0.852
-step  225 |  16.6s | loss  0.195 | test accuracy 0.850
-step  300 |  17.6s | loss  0.160 | test accuracy 0.852
-step  375 |  18.5s | loss  0.127 | test accuracy 0.852
-step  450 |  19.5s | loss  0.198 | test accuracy 0.852
-step  525 |  20.5s | loss  0.128 | test accuracy 0.843
-step  600 |  21.5s | loss  0.263 | test accuracy 0.853
-step  675 |  22.5s | loss  0.183 | test accuracy 0.853
-step  750 |  23.5s | loss  0.189 | test accuracy 0.853
+step   75 |   3.8s | loss  0.275 | test accuracy 0.797
+step  150 |   5.5s | loss  0.137 | test accuracy 0.795
+step  225 |   6.9s | loss  0.195 | test accuracy 0.807
+step  300 |   8.2s | loss  0.160 | test accuracy 0.805
+step  375 |   9.8s | loss  0.127 | test accuracy 0.808
+step  450 |  11.4s | loss  0.198 | test accuracy 0.800
+step  525 |  12.9s | loss  0.128 | test accuracy 0.790
+step  600 |  14.2s | loss  0.263 | test accuracy 0.797
+step  675 |  15.6s | loss  0.183 | test accuracy 0.797
+step  750 |  17.0s | loss  0.189 | test accuracy 0.800
 ```
 
 ## A simple evaluation on three datasets
@@ -381,9 +442,9 @@ compare_with_baseline({"small, lines prior": small_lines})
 ```console
 accuracy               line   sine wave   sine + fast wave   mean
 -----------------------------------------------------------------
-small, lines prior    0.980       0.835              0.745  0.853
-logistic regression   0.950       0.750              0.725  0.808
-random forest         0.905       0.825              0.760  0.830
+small, lines prior    0.955       0.685              0.760  0.800
+logistic regression   0.955       0.705              0.760  0.807
+random forest         0.925       0.775              0.745  0.815
 ```
 
 ## 4. A richer prior
@@ -397,10 +458,10 @@ def sample_from_prior(batch_size, num_rows=50, noise_std=0.1):
     '''A batch of synthetic tables with two features x1 and x2:
     class 1 above a random boundary curve, class 0 below it.'''
     # boundary x2 = a + b*x1 + A*sin(w*x1 + phi), one per table
-    a = torch.randn(batch_size, 1)                  # intercept ~ N(0, 1)
-    b = torch.randn(batch_size, 1)                  # slope ~ N(0, 1)
-    amp = 2 * torch.rand(batch_size, 1)             # amplitude ~ U(0, 2)
-    w = 0.5 + 4.5 * torch.rand(batch_size, 1)       # frequency ~ U(0.5, 5)
+    a = torch.randn(batch_size, 1)  # intercept ~ N(0, 1)
+    b = torch.randn(batch_size, 1)  # slope ~ N(0, 1)
+    amp = 2 * torch.rand(batch_size, 1)  # amplitude ~ U(0, 2)
+    w = 0.5 + 4.5 * torch.rand(batch_size, 1)  # frequency ~ U(0.5, 5)
     phi = 2 * torch.pi * torch.rand(batch_size, 1)  # phase ~ U(0, 2 pi)
     boundary = lambda t: a + b * t + amp * torch.sin(w * t + phi)
     # points scattered around the boundary
@@ -430,16 +491,16 @@ small = train(NanoTabPFN(emb=48, layers=2), num_steps=750, lr=1e-3)
 ```
 
 ```console
-step   75 |   0.9s | loss  0.555 | test accuracy 0.633
-step  150 |   1.8s | loss  0.387 | test accuracy 0.857
-step  225 |   2.8s | loss  0.413 | test accuracy 0.870
-step  300 |   3.7s | loss  0.397 | test accuracy 0.875
-step  375 |   4.6s | loss  0.467 | test accuracy 0.880
-step  450 |   5.5s | loss  0.286 | test accuracy 0.890
-step  525 |   6.6s | loss  0.295 | test accuracy 0.882
-step  600 |   7.8s | loss  0.353 | test accuracy 0.898
-step  675 |   8.9s | loss  0.218 | test accuracy 0.892
-step  750 |   9.9s | loss  0.291 | test accuracy 0.887
+step   75 |   1.4s | loss  0.555 | test accuracy 0.650
+step  150 |   2.8s | loss  0.387 | test accuracy 0.803
+step  225 |   4.2s | loss  0.413 | test accuracy 0.790
+step  300 |   5.6s | loss  0.397 | test accuracy 0.850
+step  375 |   6.9s | loss  0.467 | test accuracy 0.852
+step  450 |   8.4s | loss  0.286 | test accuracy 0.827
+step  525 |   9.7s | loss  0.295 | test accuracy 0.855
+step  600 |  11.1s | loss  0.353 | test accuracy 0.858
+step  675 |  12.4s | loss  0.218 | test accuracy 0.863
+step  750 |  13.7s | loss  0.291 | test accuracy 0.865
 ```
 
 ### Results with the richer prior
@@ -458,10 +519,10 @@ compare_with_baseline(
 ```console
 accuracy               line   sine wave   sine + fast wave   mean
 -----------------------------------------------------------------
-small, lines prior    0.980       0.835              0.745  0.853
-small, wave prior     0.945       0.905              0.810  0.887
-logistic regression   0.950       0.750              0.725  0.808
-random forest         0.905       0.825              0.760  0.830
+small, lines prior    0.955       0.685              0.760  0.800
+small, wave prior     0.940       0.835              0.820  0.865
+logistic regression   0.955       0.705              0.760  0.807
+random forest         0.925       0.775              0.745  0.815
 ```
 
 ## 5. Scaling up
@@ -473,16 +534,16 @@ large = train(NanoTabPFN(emb=96, layers=4), num_steps=1500, lr=1e-3)
 ```
 
 ```console
-step  150 |   7.7s | loss  0.277 | test accuracy 0.882
-step  300 |  12.7s | loss  0.275 | test accuracy 0.890
-step  450 |  17.2s | loss  0.284 | test accuracy 0.918
-step  600 |  21.8s | loss  0.408 | test accuracy 0.923
-step  750 |  26.5s | loss  0.325 | test accuracy 0.927
-step  900 |  31.1s | loss  0.225 | test accuracy 0.918
-step 1050 |  35.7s | loss  0.277 | test accuracy 0.932
-step 1200 |  40.2s | loss  0.366 | test accuracy 0.923
-step 1350 |  45.2s | loss  0.285 | test accuracy 0.925
-step 1500 |  50.1s | loss  0.155 | test accuracy 0.923
+step  150 |   6.2s | loss  0.277 | test accuracy 0.858
+step  300 |  12.0s | loss  0.275 | test accuracy 0.862
+step  450 |  18.0s | loss  0.284 | test accuracy 0.898
+step  600 |  24.0s | loss  0.408 | test accuracy 0.898
+step  750 |  30.0s | loss  0.325 | test accuracy 0.893
+step  900 |  35.8s | loss  0.225 | test accuracy 0.873
+step 1050 |  41.6s | loss  0.277 | test accuracy 0.887
+step 1200 |  47.9s | loss  0.366 | test accuracy 0.908
+step 1350 |  53.6s | loss  0.285 | test accuracy 0.903
+step 1500 |  59.2s | loss  0.155 | test accuracy 0.905
 ```
 
 ## Evaluating the larger model
@@ -505,10 +566,10 @@ compare_with_baseline(
 ```console
 accuracy               line   sine wave   sine + fast wave   mean
 -----------------------------------------------------------------
-small, wave prior     0.945       0.905              0.810  0.887
-large, wave prior     0.965       0.920              0.885  0.923
-logistic regression   0.950       0.750              0.725  0.808
-random forest         0.905       0.825              0.760  0.830
+small, wave prior     0.940       0.835              0.820  0.865
+large, wave prior     0.945       0.910              0.860  0.905
+logistic regression   0.955       0.705              0.760  0.807
+random forest         0.925       0.775              0.745  0.815
 ```
 
 ## Next steps
