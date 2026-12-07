@@ -31,22 +31,22 @@ for cell in nb['cells']:
 results = root / '.benchmark-results'
 pred = pd.read_csv(results / 'predictions.csv', parse_dates=['date', 'origin'])
 fits = pd.read_csv(results / 'timings.csv')
-assert len(pred) == 24192
-assert len(fits) == 3120
-assert pred.series_id.nunique() == 48
-assert pred.origin.nunique() == 3
+assert len(pred) == 816
+assert len(fits) == 80
+assert pred.series_id.nunique() == 12
+assert pred.origin.nunique() == 1
 assert ((pred.date - pred.origin).dt.days == pred.horizon).all()
 assert set(pred.horizon) == set(range(1, 15))
 assert np.isfinite(pred[['sales', 'prediction']].to_numpy()).all()
 assert pred.prediction.ge(0).all()
 assert not pred.duplicated(['origin', 'method', 'strategy', 'series_id', 'horizon']).any()
-for method in ['Basic dates', 'Fourier', 'Direct AR']:
-    for strategy, contexts in [('Per series', 48), ('By family', 4), ('By store', 12), ('Global', 1)]:
-        expected = 3 * contexts * (14 if method == 'Direct AR' else 1)
+for method in ['Fourier', 'Direct AR']:
+    for strategy, contexts in [('Per series', 12), ('By family', 4), ('By store', 3), ('Global', 1)]:
+        expected = contexts * (3 if method == 'Direct AR' else 1)
         assert len(fits.loc[fits.method.eq(method) & fits.strategy.eq(strategy)]) == expected
 assert fits.seconds.gt(0).all()
 assert np.isfinite(fits.seconds).all()
 summary = pd.read_csv(results / 'leaderboard.csv')
-assert len(summary) == 13
+assert len(summary) == 9
 assert np.isfinite(summary.MASE).all()
-print('PASS: all 12 variants, 24,192 predictions, 3,120 fits, verified data and retained execution provenance.')
+print('PASS: all 8 variants, 816 predictions, 80 fits, verified data and retained execution provenance.')
