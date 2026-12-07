@@ -1,0 +1,412 @@
+---
+title: 'Insurance Pricing: TabPFN-4 vs GLM and Gradient Boosting'
+description: Predict the pure premium of motor policies on zero-inflated claims data
+  with TabPFN-4 through the API, and compare with a GLM and gradient boosting on next
+  year's policies
+icon: car-burst
+cookbookTags:
+- regression
+- insurance
+- api
+authors:
+- name: Paul Egorov
+  linkedin: https://www.linkedin.com/in/paul-egorov/
+colab_url: https://colab.research.google.com/github/PriorLabs/tabpfn-cookbook/blob/main/notebooks/insurance_pricing_out_of_time.ipynb
+---
+{/* cookbook-meta:start process_markdown.py */}
+<div className="cookbook-meta">
+{/* cookbook-authors:start process_markdown.py */}
+<div className="cookbook-authors">
+  <div className="cookbook-author-bar">
+    <span className="cookbook-author-by">By</span>
+    <span className="cookbook-author-list"><span className="cookbook-author-entry"><span className="cookbook-author-name">Paul Egorov</span><span className="cookbook-author-links"><a href="https://www.linkedin.com/in/paul-egorov/" className="cookbook-author-icon-link" aria-label="LinkedIn" target="_blank" rel="noopener noreferrer"><svg className="cookbook-author-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20.447 20.452h-3.554v-5.569c0-1.328-.027-3.037-1.852-3.037-1.853 0-2.136 1.445-2.136 2.939v5.667H9.351V9h3.414v1.561h.046c.477-.9 1.637-1.85 3.37-1.85 3.601 0 4.267 2.37 4.267 5.455v6.286zM5.337 7.433a2.062 2.062 0 1 1 0-4.124 2.062 2.062 0 0 1 0 4.124zM7.119 20.452H3.555V9h3.564v11.452zM22.225 0H1.771C.792 0 0 .774 0 1.729v20.542C0 23.227.792 24 1.771 24h20.451C23.2 24 24 23.227 24 22.271V1.729C24 .774 23.2 0 22.222 0h.003z"/></svg></a></span></span></span>
+  </div>
+</div>
+{/* cookbook-authors:end process_markdown.py */}
+{/* cookbook-colab:start process_markdown.py */}
+<div className="cookbook-colab">
+  <a href="https://colab.research.google.com/github/PriorLabs/tabpfn-cookbook/blob/main/notebooks/insurance_pricing_out_of_time.ipynb" className="cookbook-colab-button" target="_blank" rel="noopener noreferrer">
+    <svg className="cookbook-colab-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="#F9AB00" d="M16.9414 4.9757a7.033 7.033 0 0 0-4.9308 2.0646 7.033 7.033 0 0 0-.1232 9.8068l2.395-2.395a3.6455 3.6455 0 0 1 5.1497-5.1478l2.397-2.3989a7.033 7.033 0 0 0-4.8877-1.9297zM7.07 4.9855a7.033 7.033 0 0 0-4.8878 1.9316l2.3911 2.3911a3.6434 3.6434 0 0 1 5.0227.1271l1.7341-2.9737-.0997-.0802A7.033 7.033 0 0 0 7.07 4.9855zm15.0093 2.1721l-2.3892 2.3911a3.6455 3.6455 0 0 1-5.1497 5.1497l-2.4067 2.4068a7.0362 7.0362 0 0 0 9.9456-9.9476zM1.932 7.1674a7.033 7.033 0 0 0-.002 9.6816l2.397-2.397a3.6434 3.6434 0 0 1-.004-4.8916zm7.664 7.4235c-1.38 1.3816-3.5863 1.411-5.0168.1134l-2.397 2.395c2.4693 2.3328 6.263 2.5753 9.0072.5455l.1368-.1115z"/></svg>
+    <span className="cookbook-colab-label">Open in Colab</span>
+  </a>
+</div>
+{/* cookbook-colab:end process_markdown.py */}
+</div>
+{/* cookbook-meta:end process_markdown.py */}
+*Price next year's motor policies from the raw policy table: no feature engineering, no tuning, no GPU.*
+
+An insurer sets a price before it knows what a policy will cost. Most policies make no claim, so the prediction target is *zero-inflated*. Policies also run for different lengths of time and therefore expose the insurer to different amounts of risk. The quantity to predict is the **pure premium**: the expected claim cost per year of cover.
+
+[TabPFN-4](https://priorlabs.ai/technical-reports/tabpfn-4-preview) is a tabular foundation model: it takes the table as context in a single forward pass, with no training and no feature engineering. This notebook predicts the pure premium with **TabPFN-4** through the Prior Labs API. It compares TabPFN-4 with the two models that pricing teams use: an actuarial frequency × severity **GLM** and a frequency × severity **gradient boosting model (GBM)**.
+
+- **Data:** 354,000 policy-years of a motor insurance portfolio, 2022–2024.
+- **Test:** train on 2022–2023, price the 2024 policies.
+- **Result:** without any feature engineering, TabPFN-4 separates high-risk policies from low-risk ones better than both models.
+
+## Setup
+
+TabPFN-4 runs on the Prior Labs API, so the notebook needs an API key and no GPU. To run it:
+
+1. Create a key at [platform.priorlabs.ai/account/api-keys](https://platform.priorlabs.ai/account/api-keys).
+2. In Colab, click the key icon in the left sidebar, add a secret named `TABPFN_TOKEN` with your key, and switch on notebook access. Outside Colab, set the `TABPFN_TOKEN` environment variable. If neither is set, the notebook asks for the key; the input is hidden.
+3. Run all cells. The notebook takes a few minutes.
+
+```python
+%pip install -q "tabpfn-client==0.11.2" "scikit-learn==1.9.0" "pandas==2.3.3" "numpy==2.5.4" "matplotlib==3.11.2"
+```
+
+```python
+import os
+import time
+import warnings
+from getpass import getpass
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import tabpfn_client
+from sklearn.compose import make_column_transformer
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import GammaRegressor, PoissonRegressor
+from sklearn.metrics import auc, mean_tweedie_deviance
+from sklearn.model_selection import GroupShuffleSplit
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import KBinsDiscretizer, OneHotEncoder
+from tabpfn_client import TabPFNRegressor
+from tabpfn_client.api_models import ModelVersion
+
+%config InlineBackend.figure_format = "retina"
+warnings.simplefilter("ignore")
+plt.style.use("seaborn-v0_8-whitegrid")
+COLORS = {"GLM": "#F28E2B", "GBM": "#8C8C8C", "TabPFN-4": "#4E79A7", "Actual": "#222222"}
+
+try:
+    from google.colab import userdata
+    token = userdata.get("TABPFN_TOKEN")
+except Exception:  # not in Colab, or no secret with that name
+    token = os.environ.get("TABPFN_TOKEN") or getpass("TabPFN API key: ")
+tabpfn_client.set_access_token(token.strip())
+_ = tabpfn_client.get_api_usage()  # fails here if the key is wrong
+```
+
+## Data
+
+The data is [A detailed dataset of motor insurance policies with coverage-specific financial information](https://data.mendeley.com/datasets/sw4jmdb2sm/1) by Espinosa, Lledó and Atance (2026, CC BY 4.0). The notebook loads a [copy](https://github.com/PriorLabs/tabpfn-cookbook/tree/main/datasets/insurance_pricing_out_of_time) with the columns it uses. Each row is one policy in one calendar year, with:
+
+- 14 rating factors known when the policy is written, such as driver age, vehicle value, vehicle brand and type of cover;
+- `total_exposure`, the policy length: the part of the year the policy was in force;
+- `total_claims` and `total_incurred`, the number and the cost in EUR of that year's claims, over all coverages.
+
+The target is the pure premium, `total_incurred / total_exposure`. Two choices follow pricing practice:
+
+- **Large losses are capped** at EUR 100,000 per policy-year. A few very large claims would otherwise drive every result, so a pricing team prices the part above the cap separately.
+- **The features are what the insurer knows when it writes the policy.** The source also has the insurer's own premiums, which are the output of its current tariff, and `policy_status`, which is known only at the end of the year. The models do not use them, and the copy leaves them out.
+
+```python
+DATA = Path("../datasets/insurance_pricing_out_of_time/motor_policies_2022_2024.csv.gz")
+if not DATA.exists():  # not running from a repo checkout, e.g. on Colab
+    DATA = "https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/datasets/insurance_pricing_out_of_time/motor_policies_2022_2024.csv.gz"
+raw = pd.read_csv(DATA)
+raw = raw[raw["total_exposure"] > 0].reset_index(drop=True)
+
+CATEGORICAL = ["policy_type", "business_type", "payment_frequency", "bonus_score", "fuel_type",
+               "vehicle_brand", "municipality_type", "circulation_area"]
+NUMERIC = ["driver_age", "vehicle_age", "age_driving_licence", "vehicle_value", "seats", "power_to_weight_ratio"]
+X = raw[CATEGORICAL + NUMERIC]
+
+CAP = 100_000
+years = raw["total_exposure"].to_numpy()
+cost = raw["total_incurred"].clip(upper=CAP).to_numpy()
+claims = raw["total_claims"].where(cost > 0, 0).to_numpy()  # a claim that cost nothing does not count
+print(f"{len(raw):,} policy-years, {np.mean(cost == 0):.0%} without claim cost, {int((raw['total_incurred'] > CAP).sum())} capped; "
+      f"cost per year of cover: EUR {cost.sum() / years.sum():.0f}")
+
+fig, (left, right) = plt.subplots(1, 2, figsize=(14, 3.5))
+shares = [np.mean(cost == 0), np.mean(cost > 0)]
+left.bar(["No claim cost", "Claim cost"], shares, color=[COLORS["GBM"], COLORS["TabPFN-4"]])
+for position, share in enumerate(shares):
+    left.text(position, share + 0.02, f"{share:.0%}", ha="center")
+left.set(title="Most policy-years cost nothing", ylabel="Share of policy-years", ylim=(0, 1))
+right.hist(cost[cost > 0], bins=np.logspace(0, 5, 51), color=COLORS["TabPFN-4"])
+right.set(title="The others range from a few euros to the cap", xlabel="Claim cost of a policy-year, EUR (log scale)",
+          ylabel="Policy-years", xscale="log")
+plt.show()
+```
+
+```console
+354,091 policy-years, 88% without claim cost, 23 capped; cost per year of cover: EUR 285
+```
+
+![Data](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/insurance_pricing_out_of_time/plot-01.png)
+
+### How the test works
+
+A tariff built on past years prices next year's policies. The test copies that: the models learn from 2022 and 2023, and we score them on 2024. This is an *out-of-time* split. A random split would mix the years, hide the change in claim cost from one year to the next, and make every model look better than it is in use.
+
+We hold back 30% of the 2022–2023 policyholders as a **calibration set**. No model sees them in training. In the Results section they tell us whether a model's price level is right.
+
+Three numbers score a model on 2024, each weighted by exposure:
+
+- **Gini:** how well the model separates high-risk policies from low-risk ones. Sort the policies from lowest to highest predicted premium and plot the share of claim cost against the share of exposure (the Lorenz curve). The Gini is 1 minus twice the area under that curve. 0 means no ranking, and higher is better. Ranking is what lets an insurer charge each risk its own price.
+- **Price level:** total predicted cost over total actual cost. 1.0 means the portfolio as a whole is priced right.
+- **Tweedie deviance** (power 1.5): one score for ranking and level together, and the usual loss for a cost that is mostly zero. Lower is better.
+
+```python
+test = np.flatnonzero(raw["year"] == 2024)
+past = np.flatnonzero(raw["year"] < 2024)
+splitter = GroupShuffleSplit(n_splits=1, test_size=0.3, random_state=0)
+fit_part, cal_part = next(splitter.split(past, groups=raw["insured_id"][past]))
+train, cal = past[fit_part], past[cal_part]
+held = np.r_[cal, test]                # the rows every model predicts
+with_claim = train[claims[train] > 0]  # the training rows of the severity models
+print(f"train: {len(train):,} | calibration: {len(cal):,} | test: {len(test):,} policy-years")
+
+
+def lorenz(rows, premium):
+    """Share of exposure and share of claim cost, policies sorted from lowest to highest premium."""
+    order = rows[np.argsort(premium[rows], kind="stable")]
+    return np.r_[0, np.cumsum(years[order])] / years[order].sum(), np.r_[0, np.cumsum(cost[order])] / cost[order].sum()
+
+
+def gini(rows, premium):
+    return 1 - 2 * auc(*lorenz(rows, premium))
+
+
+def price_level(rows, premium):
+    return (premium[rows] * years[rows]).sum() / cost[rows].sum()
+
+
+def deviance(rows, premium):
+    return mean_tweedie_deviance(cost[rows] / years[rows], premium[rows], sample_weight=years[rows], power=1.5)
+
+
+premiums = {}
+```
+
+```console
+train: 130,328 | calibration: 55,678 | test: 168,085 policy-years
+```
+
+## Models
+
+All three models predict the same target, a rate per year of cover, and all three get the policy length, the exposure of each policy-year, as its weight. In the GLM and the GBM the weight multiplies the loss of the row, so a policy in force for one month counts for a twelfth of one in force all year.
+
+### GLM
+
+The GLM is the pricing standard. A Poisson model predicts the claims per year, a Gamma model the cost per claim, and the pure premium is their product. A GLM is linear, so the table first becomes a design matrix: each numeric column is cut into ten bins, and each categorical column is one-hot encoded.
+
+```python
+design = make_column_transformer(
+    (make_pipeline(SimpleImputer(strategy="median"),
+                   KBinsDiscretizer(n_bins=10, encode="onehot", strategy="quantile", subsample=None)), NUMERIC),
+    (OneHotEncoder(handle_unknown="ignore", min_frequency=20), CATEGORICAL),
+)
+Z = design.fit(X.iloc[train]).transform(X)
+frequency = PoissonRegressor(alpha=1e-3, max_iter=1000)
+frequency.fit(Z[train], claims[train] / years[train], sample_weight=years[train])
+severity = GammaRegressor(alpha=1.0, max_iter=1000)
+severity.fit(Z[with_claim], cost[with_claim] / claims[with_claim], sample_weight=claims[with_claim])
+premiums["GLM"] = frequency.predict(Z) * severity.predict(Z)
+print(f"GLM: {X.shape[1]} raw columns became {Z.shape[1]} design columns")
+```
+
+```console
+GLM: 14 raw columns became 117 design columns
+```
+
+### GBM
+
+The GBM is the usual challenger: the same two models as gradient-boosted trees, which take the columns as they are. For both baselines we picked the regularisation strength and the tree size from a small grid on the calibration set.
+
+```python
+X_gbm = X.astype({column: "category" for column in CATEGORICAL})
+settings = dict(categorical_features="from_dtype", learning_rate=0.05, max_iter=2000, early_stopping=True, random_state=0)
+frequency = HistGradientBoostingRegressor(loss="poisson", max_leaf_nodes=8, **settings)
+frequency.fit(X_gbm.iloc[train], claims[train] / years[train], sample_weight=years[train])
+severity = HistGradientBoostingRegressor(loss="gamma", max_leaf_nodes=4, **settings)
+severity.fit(X_gbm.iloc[with_claim], cost[with_claim] / claims[with_claim], sample_weight=claims[with_claim])
+premiums["GBM"] = frequency.predict(X_gbm) * severity.predict(X_gbm)
+print(f"GBM: {frequency.n_iter_} trees for frequency, {severity.n_iter_} for severity")
+```
+
+```console
+GBM: 123 trees for frequency, 58 for severity
+```
+
+### TabPFN-4
+
+TabPFN-4 takes the raw table, strings and missing values included, and predicts the pure premium directly: one model, one `fit` call, no grid. Two options fit this problem:
+
+- `presets="zero_inflated"` sets the model up for a zero-inflated target: one that is never negative and has many zeros.
+- `sample_weight` takes the policy length. Each policy-year passes its exposure as a sample weight, and TabPFN-4 reads the weight as an input: a row counts roughly as that many rows.
+
+`create_default_for_version` pins the model version, so the numbers stay the same after later releases.
+
+```python
+start = time.perf_counter()
+model = TabPFNRegressor.create_default_for_version(ModelVersion.V4, presets="zero_inflated")
+model.fit(X.iloc[train], cost[train] / years[train], sample_weight=years[train])
+premiums["TabPFN-4"] = np.full(len(X), np.nan)
+premiums["TabPFN-4"][held] = model.predict(X.iloc[held])
+print(f"TabPFN-4: fit on {len(train):,} rows and {len(held):,} predictions in {time.perf_counter() - start:.0f} s")
+```
+
+```console
+TabPFN-4: fit on 130,328 rows and 223,763 predictions in 37 s
+```
+
+## Results
+
+The first check on a pricing model is its price level. Pricing teams correct the level with one **off-balance factor**: actual cost over predicted cost on held-out policies. We compute it on the calibration set for every model. The factor scales all premiums of a model alike, so it does not change the ranking.
+
+```python
+calibrated, rows = {}, {}
+for name, premium in premiums.items():
+    factor = 1 / price_level(cal, premium)
+    calibrated[name] = factor * premium
+    rows[name] = {
+        "Gini": gini(test, premium),
+        "Off-balance factor": factor,
+        "Price level 2024": price_level(test, calibrated[name]),
+        "Tweedie deviance": deviance(test, calibrated[name]),
+    }
+results = pd.DataFrame(rows).T
+print(f"Cost per year of cover: EUR {cost[past].sum() / years[past].sum():.0f} in 2022-2023, "
+      f"EUR {cost[test].sum() / years[test].sum():.0f} in 2024")
+results.round(3)
+```
+
+```console
+Cost per year of cover: EUR 278 in 2022-2023, EUR 293 in 2024
+           Gini  Off-balance factor  Price level 2024  Tweedie deviance
+GLM       0.274               1.008             0.944            90.287
+GBM       0.266               1.015             0.941            90.410
+TabPFN-4  0.285               0.951             0.948            89.955
+```
+
+- **Ranking:** TabPFN-4 has the highest Gini: 0.285, against 0.274 for the GLM and 0.266 for the GBM.
+- **Price level:** every model needs only a small factor: 1.008 for the GLM, 1.015 for the GBM and 0.951 for TabPFN-4. With it, all three price 2024 between 5% and 6% too low. That comes from the data, not from the models: a year of cover cost EUR 278 in 2022–2023 and EUR 293 in 2024. A pricing team adds a cost trend for this.
+- **Overall:** TabPFN-4 has the lowest Tweedie deviance.
+
+A few costly policies can move both scores, so we check that the lead of TabPFN-4 is more than chance. We draw the 2024 policies again with replacement 200 times. On every draw we compare the Gini and the Tweedie deviance of TabPFN-4 with those of the baseline that has the higher Gini.
+
+We also split the 2024 policies into two groups: policyholders who were already in the 2022–2023 data, and policyholders who are new in 2024. A flexible model can look good only because it has met the same policyholders before, so the new ones are the harder test.
+
+```python
+best = results["Gini"].drop("TabPFN-4").idxmax()
+rng = np.random.default_rng(0)
+leads = []
+for _ in range(200):
+    draw = rng.choice(test, size=len(test))
+    leads.append([gini(draw, premiums["TabPFN-4"]) - gini(draw, premiums[best]),
+                  deviance(draw, calibrated["TabPFN-4"]) - deviance(draw, calibrated[best])])
+low, high = np.quantile(leads, [0.025, 0.975], axis=0)
+for score, lower, upper in zip(["Gini", "Tweedie deviance"], low, high):
+    print(f"TabPFN-4 minus {best}, {score}: {results[score]['TabPFN-4'] - results[score][best]:+.3f} "
+          f"(95% interval {lower:+.3f} to {upper:+.3f})")
+
+known = np.isin(raw["insured_id"][test], raw["insured_id"][past])
+print(f"{1 - known.mean():.0%} of the 2024 policy-years belong to a policyholder who is new in 2024")
+segments = {"All 2024 policies": test, "Policyholder known\nfrom 2022–2023": test[known], "Policyholder\nnew in 2024": test[~known]}
+by_segment = pd.DataFrame({segment: {name: gini(part, premium) for name, premium in premiums.items()}
+                           for segment, part in segments.items()}).T
+ax = by_segment.plot.bar(figsize=(8, 3.5), color=[COLORS[name] for name in by_segment], rot=0, width=0.75)
+for bars in ax.containers:
+    ax.bar_label(bars, fmt="%.3f", padding=2)
+ax.set(title="Gini on the 2024 policies (higher is better)", yticks=[], ylim=(0, 1.3 * by_segment.to_numpy().max()))
+ax.legend(frameon=False, loc="upper right", ncol=3)
+ax.grid(False)
+ax.spines[["top", "right", "left"]].set_visible(False)
+plt.show()
+```
+
+```console
+TabPFN-4 minus GLM, Gini: +0.011 (95% interval +0.007 to +0.018)
+TabPFN-4 minus GLM, Tweedie deviance: -0.333 (95% interval -0.511 to -0.184)
+37% of the 2024 policy-years belong to a policyholder who is new in 2024
+```
+
+![Results](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/insurance_pricing_out_of_time/plot-02.png)
+
+Neither 95% interval includes zero: the Gini of TabPFN-4 is higher by 0.007 to 0.018, and its Tweedie deviance is lower by 0.184 to 0.511. TabPFN-4 also has the highest Gini in both groups. For policyholders who are new in 2024, it scores 0.224, against 0.213 for the GBM and 0.209 for the GLM.
+
+Two charts show what is behind the numbers. Both use the 2024 policies and the premiums after the off-balance factor. In both, the policies are sorted and cut into ten equal groups (deciles), and each point is the average of one group.
+
+- **Left:** a *lift chart* for TabPFN-4. The policies are sorted by their TabPFN-4 premium. A good model does two things here: its line rises steeply, because it separates cheap policies from costly ones, and it stays close to the actual cost.
+- **Right:** a *double lift chart*, the standard way to compare a new pricing model with the current one. The policies are sorted by the TabPFN-4 premium divided by the GLM premium. In group 1 TabPFN-4 asks much less than the GLM, in group 10 much more. The black line is what the policies cost.
+
+```python
+GROUPS = np.arange(1, 11)
+
+
+def ten_groups(values):
+    # The 2024 policies in ten equal groups, lowest `values` first.
+    return np.array_split(test[np.argsort(values[test], kind="stable")], 10)
+
+
+def per_year(values, groups):
+    return np.array([values[group].sum() / years[group].sum() for group in groups])
+
+
+spread = []
+for name, premium in calibrated.items():
+    groups = ten_groups(premium)
+    actual_over_predicted = per_year(cost, groups) / per_year(premium * years, groups)
+    spread.append(f"{name} {actual_over_predicted.min():.2f} to {actual_over_predicted.max():.2f}")
+
+fig, (left, right) = plt.subplots(1, 2, figsize=(14, 4.5))
+groups = ten_groups(calibrated["TabPFN-4"])
+lift = {"Actual": per_year(cost, groups), "TabPFN-4": per_year(calibrated["TabPFN-4"] * years, groups)}
+for name, values in lift.items():
+    left.plot(GROUPS, values, marker="o", color=COLORS[name], label=name)
+left.set(title="TabPFN-4 premium against actual cost", xlabel="2024 policies in ten equal groups, lowest TabPFN-4 premium first",
+         ylabel="EUR per year of cover", xticks=GROUPS, ylim=(0, None))
+left.legend()
+
+groups = ten_groups(calibrated["TabPFN-4"] / calibrated[best])
+lines = {"Actual": per_year(cost, groups), "TabPFN-4": per_year(calibrated["TabPFN-4"] * years, groups),
+         best: per_year(calibrated[best] * years, groups)}
+for name, values in lines.items():
+    right.plot(GROUPS, values, marker="o", color=COLORS[name], label=name)
+right.set(title=f"Where TabPFN-4 and the {best} disagree", ylabel="EUR per year of cover", xticks=GROUPS,
+          xlabel=f"2024 policies in ten equal groups, sorted by TabPFN-4 premium / {best} premium")
+right.set_xticklabels(["1\nTabPFN-4\nasks less", *GROUPS[1:-1], "10\nTabPFN-4\nasks more"])
+right.legend(loc="upper center")
+plt.show()
+
+print("Actual / predicted over the ten groups: " + ", ".join(spread))
+print(f"Lift chart: actual cost of EUR {lift['Actual'][0]:.0f} in group 1 and EUR {lift['Actual'][-1]:.0f} in group 10")
+for group in (0, 9):
+    print(f"Double lift, group {group + 1}: " + ", ".join(f"{name} EUR {values[group]:.0f}" for name, values in lines.items()))
+print("Double lift, mean gap to actual cost over the ten groups: "
+      + ", ".join(f"{name} EUR {np.abs(values - lines['Actual']).mean():.0f}" for name, values in lines.items() if name != "Actual"))
+```
+
+```console
+Actual / predicted over the ten groups: GLM 0.97 to 1.22, GBM 1.01 to 1.27, TabPFN-4 0.97 to 1.14
+Lift chart: actual cost of EUR 135 in group 1 and EUR 683 in group 10
+Double lift, group 1: Actual EUR 330, TabPFN-4 EUR 297, GLM EUR 378
+Double lift, group 10: Actual EUR 399, TabPFN-4 EUR 370, GLM EUR 287
+Double lift, mean gap to actual cost over the ten groups: TabPFN-4 EUR 18, GLM EUR 37
+```
+
+![Results](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/insurance_pricing_out_of_time/plot-03.png)
+
+On the left, the TabPFN-4 premium follows the actual cost over the whole range: from EUR 135 per year in group 1 to EUR 683 in group 10, about five times as much. Actual over predicted cost stays between 0.97 and 1.14 in the ten groups. That is the narrowest range of the three models; the first printed line has all three.
+
+On the right, the actual cost follows TabPFN-4 where the two models disagree:
+
+- **Group 10:** TabPFN-4 asks EUR 370 and the GLM EUR 287. The policies cost EUR 399.
+- **Group 1:** TabPFN-4 asks EUR 297 and the GLM EUR 378. The policies cost EUR 330.
+- **All ten groups:** TabPFN-4 is EUR 18 away from the actual cost on average, the GLM EUR 37.
+
+An insurer that prices with the GLM charges group 1 too much and group 10 too little. A competitor with the better model wins the first group and leaves it the second.
+
+## Takeaways
+
+- **Better ranking on next year's policies.** Trained on 2022–2023 and scored on 2024, TabPFN-4 ranks risks better than a GLM and a GBM, and the lead is larger than the sampling noise.
+- **No feature engineering, no tuning.** One `fit` call on the raw table, with `presets="zero_inflated"` and the policy length as `sample_weight`. The GLM needs a 117-column design matrix, and both baselines need a grid search.
+- **Check the price level.** Ranking and price level are separate questions. Hold back a calibration set and apply an off-balance factor, as for any pricing model. The factor depends on the data, so compute it on your own portfolio. Here, with the factor, TabPFN-4 also has the lowest Tweedie deviance.
+- **Adapt it.** This is one portfolio and one test year, so repeat the test on your own data: replace the file and the two column lists. A production tariff also models each coverage on its own, prices the capped large losses, adds a cost trend and has to explain its prices. For the last point, see the [interpretability cookbook](https://docs.priorlabs.ai/cookbook/interpret_results).
