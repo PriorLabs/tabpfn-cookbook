@@ -31,18 +31,19 @@ colab_url: https://colab.research.google.com/github/PriorLabs/tabpfn-cookbook/bl
 {/* cookbook-colab:end process_markdown.py */}
 </div>
 {/* cookbook-meta:end process_markdown.py */}
-Spare-parts demand is a panel forecasting problem: related daily series share calendar and operational patterns, but each part and plant also behaves differently. This recipe compares four `TabPFNRegressor` strategies: one model per **series**, one per **product category**, one per **location**, and a single **global** model.
+Spare-parts demand is a panel forecasting problem: related daily series share calendar and operational patterns, but each part and plant also behaves differently. This recipe uses TabPFN-4 through the Prior Labs API and compares four `TabPFNRegressor` strategies: one model per **series**, one per **product category**, one per **location**, and a single **global** model.
 
 > The data is synthetic and does not represent any real company's operations.
 
 ## Setup and data
 
-```python
-import importlib.util
+TabPFN-4 runs on the Prior Labs API, so the notebook needs an API key and no GPU. To run it:
 
-required = ("tabpfn", "pandas", "sklearn", "matplotlib")
-if not all(importlib.util.find_spec(package) for package in required):
-    %pip install -q tabpfn pandas scikit-learn matplotlib
+1. Create a key at [platform.priorlabs.ai/account/api-keys](https://platform.priorlabs.ai/account/api-keys).
+2. In Colab, click the key icon in the left sidebar, add a secret named `TABPFN_TOKEN` with your key, and switch on notebook access. Outside Colab, set the `TABPFN_TOKEN` environment variable. If neither is set, the notebook asks for the key; the input is hidden.
+
+```python
+%pip install -q "tabpfn-client==0.11.4" "numpy==2.4.6" "pandas==2.3.3" "scikit-learn==1.9.0" "matplotlib==3.11.2"
 ```
 
 ```python
@@ -51,17 +52,30 @@ import warnings
 warnings.filterwarnings("ignore", message="IProgress not found.*")
 warnings.filterwarnings("ignore", category=FutureWarning)
 
+import os
 import urllib.request
+from getpass import getpass
 from pathlib import Path
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import tabpfn_client
 from sklearn.metrics import mean_absolute_error, root_mean_squared_error
-from tabpfn import TabPFNRegressor
+from tabpfn_client import TabPFNRegressor
+from tabpfn_client.api_models import ModelVersion
 
 plt.style.use("seaborn-v0_8-whitegrid")
+
+try:
+    from google.colab import userdata
+    token = userdata.get("TABPFN_TOKEN")
+except Exception:  # not in Colab, or no secret with that name
+    token = os.environ.get("TABPFN_TOKEN") or getpass("TabPFN API key: ")
+tabpfn_client.set_access_token(token.strip())
+_ = tabpfn_client.get_api_usage()  # fails here if the key is wrong
+
 # Synthetic demand panel shipped with the cookbook (scripts/generate_spare_parts_data.py).
 DATA_PATH = Path("../datasets/forecast_spare_parts_demand/spare_parts_daily.csv")
 if not DATA_PATH.exists():  # not running from a repo checkout, e.g. on Colab
@@ -186,7 +200,7 @@ print(f"{len(train):,} training rows, {len(test):,} test rows, {len(features)} f
 
 ## Fit local, grouped, and global models
 
-The helper changes only which rows are pooled. It otherwise uses `TabPFNRegressor` defaults, requests the predictive mean, and takes the 10th and 90th percentiles as an 80% predictive interval. Constant columns are removed within each pool.
+The helper changes only which rows are pooled. It otherwise uses TabPFN-4 defaults, requests the predictive mean, and takes the 10th and 90th percentiles as an 80% predictive interval. Constant columns are removed within each pool.
 
 ```python
 def fit_by(group_column, strategy):
@@ -196,7 +210,7 @@ def fit_by(group_column, strategy):
         train_group = train if group_column is None else train[train[group_column] == value]
         usable = [column for column in features if train_group[column].nunique() > 1]
         fill = train_group[usable].median()
-        model = TabPFNRegressor()
+        model = TabPFNRegressor.create_default_for_version(ModelVersion.V4)
         model.fit(train_group[usable].fillna(fill), train_group["demand"])
         distribution = model.predict(
             test_group[usable].fillna(fill), output_type="main", quantiles=[0.1, 0.9]
@@ -237,10 +251,10 @@ metrics
 ```console
                    MAE  RMSE  WAPE (%)  80% coverage (%)
 strategy
-Global            1.04  1.59     13.81             90.48
-Series by series  1.11  1.68     14.79             88.99
-Product category  1.12  1.61     14.86             91.07
-Location          1.12  1.71     14.93             90.18
+Product category  1.04  1.61     13.88             89.88
+Global            1.06  1.60     14.08             89.29
+Location          1.08  1.69     14.43             88.99
+Series by series  1.14  1.73     15.12             89.29
 ```
 
 ```python

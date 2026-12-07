@@ -1,5 +1,5 @@
 ---
-title: Forecast Related Time Series with TabPFN 3.5
+title: Forecast Related Time Series with TabPFN-4
 description: Build date, Fourier, and autoregressive features, then compare individual,
   family, store, and global forecasting contexts.
 icon: chart-line
@@ -31,17 +31,26 @@ colab_url: https://colab.research.google.com/github/PriorLabs/tabpfn-cookbook/bl
 {/* cookbook-colab:end process_markdown.py */}
 </div>
 {/* cookbook-meta:end process_markdown.py */}
-A grocery retailer needs tomorrow's replenishment plan for many stores and product families. Promotions are planned in advance, but sales are only observed through today. We will forecast sales with **TabPFN 3.5**, first following two series visually, then sharing history across **48 series**.
+A grocery retailer needs tomorrow's replenishment plan for many stores and product families. Promotions are planned in advance, but sales are only observed through today. We will forecast sales with **TabPFN-4** through the Prior Labs API, first following two series visually, then sharing history across **12 related series**.
 
 We build ordinary date features before adding Fourier terms, introduce a two-day-ahead autoregressive forecast, and extend it to a separate model for each of 14 horizons. Finally, we compare one context per series, one per product family, one per store, and one global context. The results determine whether pooling improves accuracy, runtime, or both.
 
 ## Setup
 
+TabPFN-4 runs on the Prior Labs API, so the notebook needs an API key and no GPU. To run it:
+
+1. Create a key at [platform.priorlabs.ai/account/api-keys](https://platform.priorlabs.ai/account/api-keys).
+2. In Colab, click the key icon in the left sidebar, add a secret named `TABPFN_TOKEN` with your key, and switch on notebook access. Outside Colab, set the `TABPFN_TOKEN` environment variable. If neither is set, the notebook asks for the key; the input is hidden.
+
+The whole notebook makes **96 API fits**, well below the API's default limit of [1,000 fits per hour](https://docs.priorlabs.ai/api-reference/rate-limits).
+
 ```python
-%pip install -q "tabpfn==9.1.0" "torch==2.14.1" "numpy==2.4.6" "pandas==3.0.6" "scikit-learn==1.9.1" "matplotlib==3.11.2"
+%pip install -q "tabpfn-client==0.11.4" "numpy==2.4.6" "pandas==2.3.3" "scikit-learn==1.9.0" "matplotlib==3.11.2"
 ```
 
 ```python
+import os
+from getpass import getpass
 from pathlib import Path
 import warnings
 warnings.filterwarnings("ignore", message="IProgress not found.*")
@@ -51,18 +60,27 @@ import matplotlib.pyplot as plt
 from IPython.display import display
 import hashlib
 from urllib.request import urlretrieve
+import tabpfn_client
 
 plt.style.use("seaborn-v0_8-whitegrid")
 pd.set_option("display.max_columns", 12)
 pd.set_option("display.width", 150)
 pd.set_option("display.precision", 3)
+try:
+    from google.colab import userdata
+    token = userdata.get("TABPFN_TOKEN")
+except Exception:  # not in Colab, or no secret with that name
+    token = os.environ.get("TABPFN_TOKEN") or getpass("TabPFN API key: ")
+tabpfn_client.set_access_token(token.strip())
+_ = tabpfn_client.get_api_usage()  # fails here if the key is wrong
+
 COLORS = {"Basic dates": "#8C8C8C", "Fourier": "#E88B32", "Direct AR": "#2878B5"}
 ```
 
 ## Load a panel of related series
 We use [Favorita Store Sales](https://www.kaggle.com/competitions/store-sales-time-series-forecasting/data), accessed through a [public mirror](https://huggingface.co/datasets/t4tiana/store-sales-time-series-forecasting). The prepared teaching panel is included in this repository; its source snapshot and checksum are fixed for reproducibility. Sales are quantities, not revenue; some families include quantities measured by weight.
 
-The subset is fixed before evaluating forecasts: stores 1–12 and BEVERAGES, BREAD/BAKERY, CLEANING, and GROCERY I. These **48 store–family series** form four groups of 12. We retain roughly two years of training history plus earlier observations for lag construction. This is a teaching subset, not a benchmark of the full competition.
+The subset is fixed before evaluating forecasts: stores 1–12 and BEVERAGES, BREAD/BAKERY, CLEANING, and GROCERY I. These **48 store–family series** form four groups of 12. The walkthrough follows two of them; the pooling comparison uses stores 1–3 (**12 series**) to keep the number of API fits small. We retain roughly two years of training history plus earlier observations for lag construction. This is a teaching subset, not a benchmark of the full competition.
 
 Holiday features respect city/state/national scope and transferred dates. Future promotion counts are treated as plans known at the origin, matching the competition's provision of future promotions; the historical file does not preserve plan revisions. Realized future oil prices and transaction counts are excluded.
 
@@ -102,11 +120,14 @@ display(panel.loc[panel.series_id.isin(["5 / CLEANING", "9 / GROCERY I"]),
 ## Two series and a forecast origin
 We pick two series as an example. At an origin $t$, sales through $t$ are observed. Dates, calendar features, and planned promotions for $t+1$ through $t+14$ are available. Sales in that window are labels used only for scoring.
 
+To save API calls, the two example series share **one context** in the walkthrough; the store and family identifiers tell them apart. We compare this choice with one context per series later.
+
 ```python
 H = 14
 HISTORY_DAYS = 730
 DEMO_ORIGIN = pd.Timestamp("2017-05-31")
-TEST_ORIGINS = pd.to_datetime(["2017-06-30", "2017-07-14", "2017-07-28"])
+TEST_ORIGINS = pd.to_datetime(["2017-07-14"])
+DEMO_CONTEXT = "Global"  # both example series share one context
 EXAMPLES = ["5 / CLEANING", "9 / GROCERY I"]
 demo = panel.loc[panel.series_id.isin(EXAMPLES)].copy()
 
@@ -165,41 +186,34 @@ display(features.loc[features.series_id.isin(EXAMPLES) & features.date.between(
 ```
 
 ```python
-import gc
 import importlib.metadata
 import time
-import torch
-from tabpfn import TabPFNRegressor
-from tabpfn.constants import ModelVersion
+from tabpfn_client import TabPFNRegressor
+from tabpfn_client.api_models import ModelVersion
 
-assert torch.cuda.is_available(), "Select a GPU runtime to run this cookbook."
-print(f"TabPFN {importlib.metadata.version('tabpfn')} | model v3.5 | {torch.cuda.get_device_name()}")
+print(f"tabpfn-client {importlib.metadata.version('tabpfn-client')} | model v4 via the Prior Labs API")
+
+def server_seconds(model):
+    """Seconds the server spent transforming data, fitting and predicting (no queue wait)."""
+    timings = model.get_timings()
+    stages = [("fit", "train_set_transform_s"), ("fit", "fit_s"),
+              ("predict", "test_set_transform_s"), ("predict", "predict_s")]
+    values = [(timings[step] or {}).get(stage) for step, stage in stages]
+    return np.nan if any(v is None for v in values) else float(sum(values))
 
 def predict_context(train, query, columns):
-    model = TabPFNRegressor.create_default_for_version(
-        ModelVersion.V3_5, device="cuda", random_state=42)
-    torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
+    model = TabPFNRegressor.create_default_for_version(ModelVersion.V4, random_state=42)
     started = time.perf_counter()
     model.fit(train[columns], train.sales)
     prediction = np.maximum(0, model.predict(query[columns]))
-    torch.cuda.synchronize()
     stats = {"seconds": time.perf_counter() - started,
-             "peak_gpu_gb": torch.cuda.max_memory_allocated() / 1e9,
-             "train_rows": len(train), "query_rows": len(query),
-             "ensemble_members": int(model.n_estimators_)}
-    del model
-    gc.collect()
-    torch.cuda.empty_cache()
+             "server_seconds": server_seconds(model),
+             "train_rows": len(train), "query_rows": len(query)}
     return prediction, stats
-
-# Warm the model/device once; the separate warm-up is excluded from timings.
-warm = features.loc[features.series_id.eq(EXAMPLES[0]) & features.date.le(DEMO_ORIGIN)].tail(130)
-_ = predict_context(warm.iloc[:-2], warm.iloc[-2:], IDENTIFIERS + KNOWN + BASIC)
 ```
 
 ```console
-TabPFN 9.1.0 | model v3.5 | NVIDIA L4
+tabpfn-client 0.11.4 | model v4 via the Prior Labs API
 ```
 
 ```python
@@ -226,7 +240,7 @@ def forecast_contexts(train, query, columns, strategy, origin):
 
 demo_features = features.loc[features.series_id.isin(EXAMPLES)]
 basic_predictions, basic_timing = calendar_forecast(
-    demo_features, DEMO_ORIGIN, IDENTIFIERS + KNOWN + BASIC)
+    demo_features, DEMO_ORIGIN, IDENTIFIERS + KNOWN + BASIC, DEMO_CONTEXT)
 basic_predictions["method"] = "Basic dates"
 display(basic_predictions[["series_id", "date", "sales", "prediction"]].groupby("series_id").head(3))
 print("Basic-date MAE:", round(abs(basic_predictions.sales - basic_predictions.prediction).mean(), 2))
@@ -252,13 +266,13 @@ plt.show()
 
 ```console
         series_id       date      sales  prediction
-0    5 / CLEANING 2017-06-01    747.000     747.468
-1    5 / CLEANING 2017-06-02   1003.000     948.884
-2    5 / CLEANING 2017-06-03   1052.000    1035.255
-14  9 / GROCERY I 2017-06-01   8430.211    8148.824
-15  9 / GROCERY I 2017-06-02   7889.789    7344.195
-16  9 / GROCERY I 2017-06-03  11174.906   10616.280
-Basic-date MAE: 251.02
+0    5 / CLEANING 2017-06-01    747.000     923.945
+1    5 / CLEANING 2017-06-02   1003.000    1019.046
+2    5 / CLEANING 2017-06-03   1052.000    1132.407
+14  9 / GROCERY I 2017-06-01   8430.211    8048.397
+15  9 / GROCERY I 2017-06-02   7889.789    7214.112
+16  9 / GROCERY I 2017-06-03  11174.906   10944.741
+Basic-date MAE: 239.36
 ```
 
 ![Start with ordinary date features](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/forecast_hierarchical_series/plot-02.png)
@@ -316,7 +330,7 @@ plt.show()
 ```python
 CALENDAR_COLUMNS = IDENTIFIERS + KNOWN + BASIC + FOURIER
 demo_features = features.loc[features.series_id.isin(EXAMPLES)]
-fourier_predictions, fourier_timing = calendar_forecast(demo_features, DEMO_ORIGIN, CALENDAR_COLUMNS)
+fourier_predictions, fourier_timing = calendar_forecast(demo_features, DEMO_ORIGIN, CALENDAR_COLUMNS, DEMO_CONTEXT)
 fourier_predictions["method"] = "Fourier"
 date_comparison = pd.concat([basic_predictions, fourier_predictions], ignore_index=True)
 date_comparison["absolute_error"] = abs(date_comparison.sales - date_comparison.prediction)
@@ -340,13 +354,13 @@ plt.show()
 ```console
 method         Basic dates  Fourier
 series_id
-5 / CLEANING        86.465   74.851
-9 / GROCERY I      415.577  359.804
+5 / CLEANING       108.686   83.493
+9 / GROCERY I      370.024  342.000
 ```
 
 ![Add Fourier terms to describe repeating seasons](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/forecast_hierarchical_series/plot-04.png)
 
-Adding Fourier terms reduces MAE for both illustrated series. Some peaks remain underestimated.
+Adding Fourier terms reduces MAE for both series (cleaning 109 → 83, grocery 370 → 342). One origin and two series are still too few to judge.
 
 ## Add observed history to predict two days ahead
 A supervised row now has two dates: **origin** and **target date**. At origin $t$, `last_sales` is $y_t$; `sales_7d_ago` is $y_{t-7}$; the trailing means end at $t$. Promotions, Fourier terms, and calendar features belong to the **target date $t+2$**.
@@ -414,7 +428,7 @@ h2_rows = horizon_rows(demo_features, h=2)
 display(h2_rows.loc[h2_rows.origin.between(DEMO_ORIGIN - pd.Timedelta(days=2), DEMO_ORIGIN),
     ["series_id", "origin", "date", "last_sales", "sales_7d_ago", "mean_7d", "onpromotion", "sales"]]
     .sort_values(["origin", "series_id"]))
-h2_predictions, h2_timing = direct_forecast(demo_features, DEMO_ORIGIN, h=2)
+h2_predictions, h2_timing = direct_forecast(demo_features, DEMO_ORIGIN, h=2, strategy=DEMO_CONTEXT)
 display(h2_predictions[["series_id", "origin", "date", "horizon", "sales", "prediction"]])
 ```
 
@@ -427,8 +441,8 @@ display(h2_predictions[["series_id", "origin", "date", "horizon", "sales", "pred
 789    5 / CLEANING 2017-05-31 2017-06-02     891.000       730.000   840.571            9  1003.000
 1653  9 / GROCERY I 2017-05-31 2017-06-02    6190.070      5530.219  6413.057           72  7889.789
        series_id     origin       date  horizon     sales  prediction
-0   5 / CLEANING 2017-05-31 2017-06-02        2  1003.000     967.214
-1  9 / GROCERY I 2017-05-31 2017-06-02        2  7889.789    7154.654
+0   5 / CLEANING 2017-05-31 2017-06-02        2  1003.000     998.671
+1  9 / GROCERY I 2017-05-31 2017-06-02        2  7889.789    7116.978
 ```
 
 ## Forecast all 14 horizons directly
@@ -439,7 +453,7 @@ The distinction is between **origin-relative** and **target-relative** lags. Sal
 
 This implementation fits a separate model for each horizon. Historical rows pair history at an origin with the label $h$ days later, and only labels observed by the current cutoff enter training. Query rows share the history through $t$, while their target-date calendar and promotion features change with $h$. No predicted sales are fed into another horizon's history. Separate fits are a modeling choice, not a requirement imposed by lag features; the existing $h=2$ fit is reused.
 
-For our two illustrated series this requires **2 × 14 = 28 fits**, compared with **2 fits** for either calendar-only method.
+With both example series in one context, this requires **14 fits** (one per horizon), compared with **1 fit** for either calendar-only method.
 
 ```python
 # Show how the same history pairs with three different future dates and labels.
@@ -457,7 +471,7 @@ direct_parts, direct_times = [], []
 for h in range(1, H + 1):
     # Reuse the identical h=2 calculation rather than fitting it twice.
     prediction, timing = ((h2_predictions, h2_timing) if h == 2
-                          else direct_forecast(demo_features, DEMO_ORIGIN, h))
+                          else direct_forecast(demo_features, DEMO_ORIGIN, h, DEMO_CONTEXT))
     direct_parts.append(prediction)
     direct_times.append(timing)
 direct_predictions = pd.concat(direct_parts, ignore_index=True)
@@ -496,10 +510,12 @@ Pooling related series lets TabPFN learn from their shared patterns.
 
 This changes which **rows** TabPFN sees, not the forecast target. Each query still predicts one store–family series. Identifiers remain features so a shared model can distinguish stores and families.
 
-* **Per series:** each context contains one store–family history.
-* **By family:** each context contains 12 stores selling the same family.
-* **By store:** each context contains the four families sold at one store.
-* **Global:** one context contains all 48 series.
+We compare four choices on the 12 series of stores 1–3:
+
+* **Per series:** each context contains one store–family history (12 contexts).
+* **By family:** each context contains the three stores selling the same family (4 contexts).
+* **By store:** each context contains the four families sold at one store (3 contexts).
+* **Global:** one context contains all 12 series.
 
 Family and store are two different ways to group the same leaves: a store–family series belongs to both. This is pooling, not aggregation or reconciliation. Summing leaf predictions would give coherent totals, but we evaluate the individual series here.
 
@@ -520,10 +536,10 @@ for ax, strategy in zip(axes, ["Per series", "By family", "By store", "Global"])
         label = f"Store {k+1}" if strategy == "By store" else "Context"
         ax.text(x, 2.4, label, ha="center", fontsize=8,
                 bbox=dict(boxstyle="round", facecolor="#FBE4C9", edgecolor="#E88B32"))
-    count = {"Per series": 48, "By family": 4, "By store": 12, "Global": 1}[strategy]
+    count = {"Per series": 12, "By family": 4, "By store": 3, "Global": 1}[strategy]
     ax.text(1.5, -.7, f"{count} context{'s' if count > 1 else ''} in our panel", ha="center", fontsize=9)
     ax.axis("off")
-fig.suptitle("Illustration with four series; the experiment uses 48", y=1.02)
+fig.suptitle("Illustration with four series; the experiment uses 12", y=1.02)
 fig.tight_layout()
 plt.show()
 
@@ -545,94 +561,73 @@ display(features.loc[features.store_nbr.isin(["1", "2"]) & features.family.isin(
 ![Share the context across related series](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/forecast_hierarchical_series/plot-07.png)
 
 ### How many fits?
-Counts below are **per forecast origin**. “Fit” means one scikit-learn `fit` call that establishes a TabPFN context; it does not mean training the foundation model's weights. Each call may internally use an ensemble.
+“Fit” means one scikit-learn `fit` call that establishes a TabPFN context; it does not mean training the foundation model's weights. Each fit is one API call.
 
-| Context strategy | Basic dates, no AR | Fourier, no AR | AR at a single lead | Direct AR, all $H$ leads |
-|---|---:|---:|---:|---:|
-| Per series | $S$ = **48** | $S$ = **48** | $S$ = **48** | $S H$ = **672** |
-| By family | $G$ = **4** | $G$ = **4** | $G$ = **4** | $G H$ = **56** |
-| By store | $L$ = **12** | $L$ = **12** | $L$ = **12** | $L H$ = **168** |
-| Global | **1** | **1** | **1** | $H$ = **14** |
+A no-AR model predicts all 14 days from one context. Direct AR needs one context per lead, so we fit it only at leads **1, 7 and 14** (start, middle and end of the window). Basic dates is left out of this comparison: the walkthrough already compares it with Fourier terms.
 
-Here $S=48$ series, $G=4$ families, $L=12$ stores, and $H=14$. Across three test origins, each no-AR method needs **195 fits** across all pooling strategies; direct AR needs **2,730 fits**. The main comparison therefore needs **3,120 fits**. The $h=2$ results are reused from direct AR, not fitted again. The two-series walkthrough adds **32 fits**, plus one excluded warm-up.
+| Context strategy | Fourier, no AR | Direct AR, leads 1, 7, 14 |
+|---|---:|---:|
+| Per series | $S$ = **12** | $3S$ = **36** |
+| By family | $G$ = **4** | $3G$ = **12** |
+| By store | $L$ = **3** | $3L$ = **9** |
+| Global | **1** | **3** |
 
-## Evaluate three future windows
-Use the origins June 30, July 14, and July 28, 2017. Each forecast covers the next 14 days without observing any sales inside that window. At the next origin, previously observed sales may enter history. Each backtest uses a fixed 730-day training window and keeps the forecast origin unchanged throughout the forecast window.
+Here $S=12$ series, $G=4$ families and $L=3$ stores. The comparison needs **80 fits**, and the walkthrough above **16**. The cost grows quickly: direct AR at all 14 leads, with one context per series, on all 48 series and three origins would need about 2,000 fits for that variant alone, two hours at the default API limit.
 
-The primary score is **mean per-series seasonal MASE**: absolute forecast errors are divided by each series' training-only mean absolute seven-day difference, then averaged equally across series and origins. Zero-denominator series are reported and excluded from scaled scores for every method. We also report average within-series rank and the fraction of series won. Weekly seasonal-naive repeats the last observed week as a reference.
+## Evaluate one future window
+Use the origin July 14, 2017. The forecast covers the next 14 days without observing any sales inside that window. Each context uses a fixed 730-day training window.
+
+The primary score is **mean per-series seasonal MASE**: absolute forecast errors are divided by each series' training-only mean absolute seven-day difference, then averaged equally across series. Zero-denominator series are reported and excluded from scaled scores for every method. All methods are scored on the same leads (1, 7 and 14). We also report average within-series rank. Weekly seasonal-naive repeats the last observed week as a reference.
+
+One origin and 12 series give a small sample: treat small differences as noise.
 
 ```python
 STRATEGIES = ["Per series", "By family", "By store", "Global"]
+METHODS = ["Fourier", "Direct AR"]
+AR_LEADS = [1, 7, 14]
+comparison = features.loc[features.store_nbr.isin(["1", "2", "3"])]
+COMPARISON_SERIES = sorted(comparison.series_id.unique())
 all_predictions, all_timings = [], []
 for origin in TEST_ORIGINS:
     for strategy in ["Global", "By family", "By store", "Per series"]:
-        for method, columns in [("Basic dates", IDENTIFIERS + KNOWN + BASIC),
-                                ("Fourier", CALENDAR_COLUMNS)]:
-            prediction, timing = calendar_forecast(features, origin, columns, strategy)
-            all_predictions.append(prediction.assign(method=method))
-            all_timings.append(timing.assign(method=method, horizon=0))
-            print(f"{origin.date()} | {strategy} | {method}: {len(timing)} fits", flush=True)
-        for h in range(1, H + 1):
-            prediction, timing = direct_forecast(features, origin, h, strategy)
+        prediction, timing = calendar_forecast(comparison, origin, CALENDAR_COLUMNS, strategy)
+        all_predictions.append(prediction.assign(method="Fourier"))
+        all_timings.append(timing.assign(method="Fourier", horizon=0))
+        print(f"{origin.date()} | {strategy} | Fourier: {len(timing)} fits", flush=True)
+        for h in AR_LEADS:
+            prediction, timing = direct_forecast(comparison, origin, h, strategy)
             all_predictions.append(prediction.assign(method="Direct AR"))
             all_timings.append(timing.assign(method="Direct AR", horizon=h))
-        print(f"{origin.date()} | {strategy} | Direct AR: {H * len(timing)} fits", flush=True)
+        print(f"{origin.date()} | {strategy} | Direct AR: {len(AR_LEADS) * len(timing)} fits", flush=True)
 
 predictions = pd.concat(all_predictions, ignore_index=True)
 timings = pd.concat(all_timings, ignore_index=True)
-assert len(timings) == 3120
-assert len(predictions) == 3 * 4 * 3 * 48 * H
+assert len(COMPARISON_SERIES) == 12
+assert len(timings) == 80
+assert len(predictions) == len(TEST_ORIGINS) * len(STRATEGIES) * 12 * (H + len(AR_LEADS))
 assert not predictions.duplicated(["origin", "strategy", "method", "series_id", "horizon"]).any()
 assert np.isfinite(predictions.prediction).all()
 ```
 
 ```console
-2017-06-30 | Global | Basic dates: 1 fits
-2017-06-30 | Global | Fourier: 1 fits
-2017-06-30 | Global | Direct AR: 14 fits
-2017-06-30 | By family | Basic dates: 4 fits
-2017-06-30 | By family | Fourier: 4 fits
-2017-06-30 | By family | Direct AR: 56 fits
-2017-06-30 | By store | Basic dates: 12 fits
-2017-06-30 | By store | Fourier: 12 fits
-2017-06-30 | By store | Direct AR: 168 fits
-2017-06-30 | Per series | Basic dates: 48 fits
-2017-06-30 | Per series | Fourier: 48 fits
-2017-06-30 | Per series | Direct AR: 672 fits
-2017-07-14 | Global | Basic dates: 1 fits
 2017-07-14 | Global | Fourier: 1 fits
-2017-07-14 | Global | Direct AR: 14 fits
-2017-07-14 | By family | Basic dates: 4 fits
+2017-07-14 | Global | Direct AR: 3 fits
 2017-07-14 | By family | Fourier: 4 fits
-2017-07-14 | By family | Direct AR: 56 fits
-2017-07-14 | By store | Basic dates: 12 fits
-2017-07-14 | By store | Fourier: 12 fits
-2017-07-14 | By store | Direct AR: 168 fits
-2017-07-14 | Per series | Basic dates: 48 fits
-2017-07-14 | Per series | Fourier: 48 fits
-2017-07-14 | Per series | Direct AR: 672 fits
-2017-07-28 | Global | Basic dates: 1 fits
-2017-07-28 | Global | Fourier: 1 fits
-2017-07-28 | Global | Direct AR: 14 fits
-2017-07-28 | By family | Basic dates: 4 fits
-2017-07-28 | By family | Fourier: 4 fits
-2017-07-28 | By family | Direct AR: 56 fits
-2017-07-28 | By store | Basic dates: 12 fits
-2017-07-28 | By store | Fourier: 12 fits
-2017-07-28 | By store | Direct AR: 168 fits
-2017-07-28 | Per series | Basic dates: 48 fits
-2017-07-28 | Per series | Fourier: 48 fits
-2017-07-28 | Per series | Direct AR: 672 fits
+2017-07-14 | By family | Direct AR: 12 fits
+2017-07-14 | By store | Fourier: 3 fits
+2017-07-14 | By store | Direct AR: 9 fits
+2017-07-14 | Per series | Fourier: 12 fits
+2017-07-14 | Per series | Direct AR: 36 fits
 ```
 
 ```python
 scales = []
 naive_parts = []
 for origin in TEST_ORIGINS:
-    train = wide_sales.loc[origin - pd.Timedelta(days=HISTORY_DAYS - 1):origin]
+    train = wide_sales.loc[origin - pd.Timedelta(days=HISTORY_DAYS - 1):origin, COMPARISON_SERIES]
     scale = (train - train.shift(7)).abs().mean().rename("scale").reset_index()
     scales.append(scale.assign(origin=origin))
-    query = features.loc[features.date.between(origin + pd.Timedelta(days=1), origin + pd.Timedelta(days=H))]
+    query = comparison.loc[comparison.date.between(origin + pd.Timedelta(days=1), origin + pd.Timedelta(days=H))]
     reference = query[["series_id", "family", "date", "sales"]].copy()
     reference["horizon"] = (reference.date - origin).dt.days
     reference["prediction"] = [wide_sales.at[origin - pd.Timedelta(days=6) + pd.Timedelta(days=(h-1) % 7), series]
@@ -649,33 +644,30 @@ scored = pd.concat([predictions, *naive_parts], ignore_index=True).merge(
 scored["scaled_error"] = abs(scored.sales - scored.prediction) / scored.scale.where(scored.scale.gt(0))
 assert np.isfinite(scored.prediction).all()
 
-per_series = scored.groupby(["method", "strategy", "series_id"]).scaled_error.mean().reset_index()
+scored_leads = scored.loc[scored.horizon.isin(AR_LEADS)]
+per_series = scored_leads.groupby(["method", "strategy", "series_id"]).scaled_error.mean().reset_index()
 per_series["rank"] = per_series.groupby("series_id").scaled_error.rank(method="average")
 accuracy = per_series.groupby(["method", "strategy"]).agg(
     MASE=("scaled_error", "mean"), mean_rank=("rank", "mean")).reset_index()
 runtime = timings.groupby(["method", "strategy"]).agg(
-    fits=("seconds", "size"), seconds=("seconds", "sum"), peak_gpu_gb=("peak_gpu_gb", "max"),
-    max_context_rows=("train_rows", "max"), ensemble_members=("ensemble_members", "max")).reset_index()
+    fits=("seconds", "size"), seconds=("seconds", "sum"), server_seconds=("server_seconds", "sum"),
+    max_context_rows=("train_rows", "max")).reset_index()
 leaderboard = accuracy.merge(runtime, on=["method", "strategy"], how="left").sort_values("MASE")
 display(leaderboard.round(3).fillna("—"))
 ```
 
 ```console
 Excluded zero/undefined seasonal scales: 0 series-origin pairs
-            method        strategy   MASE  mean_rank    fits   seconds peak_gpu_gb max_context_rows ensemble_members
-6        Direct AR          Global  0.500      4.938    42.0   1254.55       5.587          32256.0              8.0
-8          Fourier       By family  0.503      5.042    12.0    65.718        4.02           8736.0              8.0
-4        Direct AR       By family  0.508      5.312   168.0   894.445       5.462           8064.0              8.0
-0      Basic dates       By family  0.523      6.646    12.0    59.265       3.154           8736.0              8.0
-5        Direct AR        By store  0.525      5.854   504.0   935.605       3.582           2688.0              8.0
-7        Direct AR      Per series  0.530      5.479  2016.0  1593.882       1.544            672.0              8.0
-11         Fourier      Per series  0.543      5.062   144.0   113.167       1.465            728.0              8.0
-9          Fourier        By store  0.549      7.375    36.0    66.589       3.266           2912.0              8.0
-3      Basic dates      Per series  0.555      6.708   144.0   104.585       1.281            728.0              8.0
-10         Fourier          Global  0.557      7.979     3.0    97.436       5.227          34944.0              8.0
-1      Basic dates        By store  0.581      8.979    36.0    59.479       2.523           2912.0              8.0
-2      Basic dates          Global  0.587      9.604     3.0    91.551       4.066          34944.0              8.0
-12  Seasonal naive  Seasonal naive  0.800     12.021       —         —           —                —                —
+           method        strategy   MASE  mean_rank  fits seconds server_seconds max_context_rows
+0       Direct AR       By family  0.498      3.583  12.0  18.708          5.919           2016.0
+4         Fourier       By family  0.523      3.917   4.0   5.091          1.907           2184.0
+3       Direct AR      Per series  0.544      4.833  36.0  42.713         15.032            672.0
+7         Fourier      Per series  0.562      5.333  12.0  13.453          4.855            728.0
+2       Direct AR          Global  0.569      5.083   3.0   5.005           2.33           8064.0
+6         Fourier          Global  0.576      5.500   1.0   1.516          0.773           8736.0
+1       Direct AR        By store  0.585      5.583   9.0  10.876          4.464           2688.0
+5         Fourier        By store  0.591      5.167   3.0   3.423          1.589           2912.0
+8  Seasonal naive  Seasonal naive  0.676      6.000     —       —              —                —
 ```
 
 ```python
@@ -686,16 +678,18 @@ bars = axes[0].barh(labels.iloc[::-1], leaderboard.MASE.iloc[::-1],
              color=[COLORS.get(x, "#78966D") for x in leaderboard.method.iloc[::-1]])
 axes[0].bar_label(bars, fmt="%.3f", padding=3, fontsize=8)
 axes[0].set_xlim(0, leaderboard.MASE.max() * 1.13)
-axes[0].set(xlabel="Mean seasonal MASE ↓", title="Accuracy across 48 series and three origins")
+axes[0].set(xlabel="Mean seasonal MASE ↓", title="Accuracy on 12 series, leads 1, 7 and 14")
 markers = {"Per series": "o", "By family": "s", "By store": "D", "Global": "^"}
 for row in leaderboard.dropna(subset=["seconds"]).itertuples():
-    axes[1].scatter(row.seconds / 60, row.MASE, color=COLORS[row.method], marker=markers[row.strategy], s=70)
-axes[1].set(xlabel="Total fit + predict time (minutes, log scale) ↓", ylabel="Mean seasonal MASE ↓",
+    axes[1].scatter(row.seconds, row.MASE, color=COLORS[row.method], marker=markers[row.strategy], s=70)
+axes[1].set(xlabel="Total fit + predict API time (seconds, log scale) ↓", ylabel="Mean seasonal MASE ↓",
             xscale="log", title="Does pooling also save compute?")
-axes[1].set_xlim(0.75, leaderboard.seconds.max() / 60 * 1.3)
+axes[1].set_xlim(leaderboard.seconds.min() * 0.7, leaderboard.seconds.max() * 1.3)
+axes[1].set_xticks([1, 2, 5, 10, 20, 50], labels=["1", "2", "5", "10", "20", "50"])
+axes[1].minorticks_off()
 from matplotlib.lines import Line2D
-feature_handles = [Line2D([], [], color=color, marker="o", linestyle="", label=method)
-                   for method, color in COLORS.items()]
+feature_handles = [Line2D([], [], color=COLORS[method], marker="o", linestyle="", label=method)
+                   for method in METHODS]
 context_handles = [Line2D([], [], color="black", marker=marker, linestyle="", label=strategy)
                    for strategy, marker in markers.items()]
 feature_legend = axes[1].legend(handles=feature_handles, title="Features", fontsize=8,
@@ -707,7 +701,7 @@ fig.tight_layout()
 plt.show()
 ```
 
-![Evaluate three future windows](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/forecast_hierarchical_series/plot-08.png)
+![Evaluate one future window](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/forecast_hierarchical_series/plot-08.png)
 
 ### Compare pooling within each feature method
 Average rank and win share below compare **only the four pooling strategies within each method**. First average errors over origins and horizons for each series, then rank. Tied wins share their weight, so the four win shares sum to 100%.
@@ -722,15 +716,18 @@ pooling_summary = pooling.groupby(["method", "strategy"]).agg(
     MASE=("scaled_error", "mean"), mean_rank=("pooling_rank", "mean"), win_share=("win_share", "mean"))
 display(pooling_summary.sort_values(["method", "MASE"]).round(3))
 
-h2 = scored.loc[scored.horizon.eq(2)].groupby(["method", "strategy"]).scaled_error.mean()
-display(h2.rename("MASE at t+2").sort_values().round(3))
+by_lead = scored_leads.groupby(["method", "strategy", "horizon"]).scaled_error.mean().unstack()
+display(by_lead.rename(columns=lambda h: f"MASE at t+{h}").round(3))
 
 fig, axes = plt.subplots(1, 4, figsize=(15, 3.5), sharey=True)
 for ax, strategy in zip(axes, STRATEGIES):
-    for method in COLORS:
+    for method in METHODS:
         rows = scored.loc[scored.strategy.eq(strategy) & scored.method.eq(method)]
         curve = rows.groupby("horizon").scaled_error.mean()
-        ax.plot(curve.index, curve, "o-", color=COLORS[method], label=method, markersize=3)
+        # Direct AR is fitted only at leads 1, 7 and 14: show points, not a line.
+        style = "o-" if method == "Fourier" else "o"
+        ax.plot(curve.index, curve, style, color=COLORS[method], label=method,
+                markersize=3 if method == "Fourier" else 6)
     naive_curve = scored.loc[scored.method.eq("Seasonal naive")].groupby("horizon").scaled_error.mean()
     ax.plot(naive_curve.index, naive_curve, "--", color="#78966D", label="Seasonal naive")
     ax.set(title=strategy, xlabel="Forecast lead (days)", xticks=[1, 2, 7, 14])
@@ -741,44 +738,40 @@ plt.show()
 ```
 
 ```console
-                         MASE  mean_rank  win_share
-method      strategy
-Basic dates By family   0.523      2.042      0.333
-            Per series  0.555      1.979      0.396
-            By store    0.581      2.812      0.146
-            Global      0.587      3.167      0.125
-Direct AR   Global      0.500      2.312      0.250
-            By family   0.508      2.458      0.292
-            By store    0.525      2.771      0.188
-            Per series  0.530      2.458      0.271
-Fourier     By family   0.503      2.042      0.375
-            Per series  0.543      2.125      0.396
-            By store    0.549      2.750      0.146
-            Global      0.557      3.083      0.083
-method          strategy
-Fourier         By family         0.519
-Basic dates     By family         0.521
-Direct AR       Global            0.545
-Fourier         Per series        0.549
-Direct AR       By family         0.564
-                Per series        0.565
-Basic dates     Per series        0.578
-Fourier         By store          0.589
-Basic dates     By store          0.609
-                Global            0.616
-Direct AR       By store          0.637
-Fourier         Global            0.640
-Seasonal naive  Seasonal naive    0.774
-Name: MASE at t+2, dtype: float64
+                       MASE  mean_rank  win_share
+method    strategy
+Direct AR By family   0.498      1.750      0.583
+          Per series  0.544      2.667      0.250
+          Global      0.569      2.583      0.000
+          By store    0.585      3.000      0.167
+Fourier   By family   0.523      2.083      0.500
+          Per series  0.562      2.750      0.083
+          Global      0.576      2.667      0.167
+          By store    0.591      2.500      0.250
+horizon                        MASE at t+1  MASE at t+7  MASE at t+14
+method         strategy
+Direct AR      By family             0.533        0.530         0.431
+               By store              0.715        0.590         0.452
+               Global                0.735        0.559         0.412
+               Per series            0.576        0.579         0.476
+Fourier        By family             0.538        0.559         0.473
+               By store              0.704        0.581         0.489
+               Global                0.653        0.613         0.462
+               Per series            0.651        0.597         0.437
+Seasonal naive Seasonal naive        0.596        0.755         0.678
 ```
 
 ![Compare pooling within each feature method](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/forecast_hierarchical_series/plot-09.png)
 
-Global direct AR has the lowest test MASE and takes less model time than per-series direct AR. Fourier features improve mean test MASE across the pooling strategies.
+Pooling by family gives the lowest test MASE for both methods: **0.498 for direct AR** and 0.523 for Fourier. Every variant beats weekly seasonal-naive (0.676). Direct AR is better than Fourier at every pooling level, by 0.006 to 0.025. Family pooling also wins the most series: 58% for direct AR and 50% for Fourier.
 
-Family pooling is particularly useful for the Fourier model: its accuracy is close to global direct AR, with much less fit-and-predict time.
+Here pooling saves compute and improves accuracy at the same time. Direct AR by family needs 12 fits and about 19 seconds of API time, against 36 fits and 43 seconds with one context per series. Store and global pooling are worse than one context per series for both methods: pooling helps only when the pooled series behave alike.
 
-Store pooling also improves direct AR accuracy and reduces model time relative to per-series fits. Global pooling improves direct AR but hurts the non-autoregressive methods, so validate the feature representation and pooling level together.
+The lead table shows where the history features help. At $t+1$, seasonal-naive is a strong reference (0.596); only direct AR by family (0.533) and per series (0.576), and Fourier by family (0.538), beat it. At $t+14$, all TabPFN variants are well below seasonal-naive.
+
+With one origin and 12 series, many of these differences are small. Before choosing a setup for your own panel, validate the feature representation and the pooling level together, on several origins.
+
+Times are wall-clock seconds for the API calls, including network and queueing; `server_seconds` counts only the server's data transform, fit and predict time.
 
 ## Apply the pattern to your own panel
 Start with a long table containing a series identifier, a date, a target, and known covariates. Make the forecast origin explicit before building any target-derived feature. Use target-date calendar and planned covariates, and origin-date history.
