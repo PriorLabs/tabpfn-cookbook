@@ -1,0 +1,204 @@
+name: Test Notebooks (Reusable)
+
+# Shared reusable workflow to execute Jupyter notebooks headlessly inside
+# ephemeral `uv` environments built from each notebook's own `pip install`
+# commands.
+#
+# Callers can run in two modes:
+#   - `sandbox` (default): tests notebooks against PyPI (e.g. tabpfn-cookbook).
+#   - `override-local`: replaces `override_package` (e.g. `tabpfn`) with the
+#     caller repo's local checkout (e.g. PriorLabs/TabPFN PRs/nightlies).
+
+on:
+  workflow_call:
+    inputs:
+      notebook_glob:
+        description: "Glob pattern for notebooks relative to the caller repo root."
+        type: string
+        default: "notebooks/**/*.ipynb"
+      notebooks:
+        description: "Optional comma- or newline-separated list of specific notebook paths (overrides notebook_glob)."
+        type: string
+        default: ""
+      changed_only:
+        description: "If true (on pull_request), only run .ipynb files added or modified in the PR."
+        type: boolean
+        default: false
+      skip:
+        description: "Optional comma- or space-separated notebook stems, filenames, or relative paths to skip."
+        type: string
+        default: ""
+      install_mode:
+        description: "Dependency resolution mode: 'sandbox' or 'override-local'."
+        type: string
+        default: "sandbox"
+      override_package:
+        description: "Package name replaced by the local checkout when install_mode is 'override-local'."
+        type: string
+        default: ""
+      python_version:
+        description: "Python version for the ephemeral uv environments."
+        type: string
+        default: "3.12"
+      runner:
+        description: "GitHub Actions runner label (e.g. 'ubuntu-latest' or 'ubuntu-22.04-4core-gpu')."
+        type: string
+        default: "ubuntu-22.04-4core-gpu"
+      timeout_minutes:
+        description: "Overall GitHub Actions job timeout in minutes."
+        type: number
+        default: 90
+      cell_timeout_seconds:
+        description: "Per-cell execution timeout in seconds."
+        type: number
+        default: 900
+      skip_missing_secrets:
+        description: "Skip notebooks requiring TABPFN_TOKEN when the secret is unavailable (e.g. external fork PRs)."
+        type: boolean
+        default: true
+      api_url:
+        description: "Optional TABPFN_CLIENT_API_URL override (e.g. staging vs prod sweeps)."
+        type: string
+        default: ""
+      enable_model_cache:
+        description: "Restore/save the TabPFN model cache directory across runs."
+        type: boolean
+        default: true
+      report_failure:
+        description: "Open or update a nightly-failure tracking issue on failure or timeout."
+        type: boolean
+        default: false
+      issue_title:
+        description: "Tracking issue title used when report_failure is true."
+        type: string
+        default: "Scheduled notebook test run failed"
+      shared_ref:
+        description: "Git ref of PriorLabs/tabpfn-cookbook to check out for shared runner scripts and actions."
+        type: string
+        default: "main"
+    secrets:
+      HF_TOKEN:
+        required: false
+      TABPFN_TOKEN:
+        required: false
+      TABPFN_CLIENT_API_KEY:
+        required: false
+
+jobs:
+  run-notebooks:
+    name: Test notebooks (${{ inputs.install_mode }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+
+    env:
+      TABPFN_MODEL_CACHE_DIR: ${{ github.workspace }}/model_cache
+      HF_HUB_CACHE: ${{ github.workspace }}/hf_cache
+      HF_HUB_DISABLE_XET: "1"
+
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: ${{ inputs.changed_only && 0 || 1 }}
+
+      - name: Checkout shared notebook runner
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: PriorLabs/tabpfn-cookbook
+          ref: ${{ inputs.shared_ref }}
+          path: .notebook-runner
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Restore model cache
+        if: inputs.enable_model_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/model_cache
+          key: model-cache-
+          enableCrossOsArchive: true
+
+      - name: Resolve changed notebooks (PR mode)
+        id: changed
+        if: inputs.changed_only && inputs.notebooks == '' && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          CHANGED=$(git diff --name-only --diff-filter=AM "$BASE_SHA"...HEAD -- '*.ipynb' | tr '\n' ',' | sed 's/,$//')
+          echo "notebooks=$CHANGED" >> "$GITHUB_OUTPUT"
+          echo "Changed notebooks: ${CHANGED:-<none>}"
+
+      - name: Run notebooks
+        if: ${{ !inputs.changed_only || inputs.notebooks != '' || github.event_name != 'pull_request' || steps.changed.outputs.notebooks != '' }}
+        shell: bash
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          TABPFN_TOKEN: ${{ secrets.TABPFN_TOKEN }}
+          TABPFN_CLIENT_API_KEY: ${{ secrets.TABPFN_CLIENT_API_KEY }}
+          TABPFN_CLIENT_API_URL: ${{ inputs.api_url }}
+          INPUT_NOTEBOOK_GLOB: ${{ inputs.notebook_glob }}
+          INPUT_NOTEBOOKS: ${{ inputs.notebooks != '' && inputs.notebooks || steps.changed.outputs.notebooks }}
+          INPUT_SKIP: ${{ inputs.skip }}
+          INPUT_INSTALL_MODE: ${{ inputs.install_mode }}
+          INPUT_OVERRIDE_PACKAGE: ${{ inputs.override_package }}
+          INPUT_PYTHON: ${{ inputs.python_version }}
+          INPUT_CELL_TIMEOUT: ${{ inputs.cell_timeout_seconds }}
+          INPUT_SKIP_MISSING_SECRETS: ${{ inputs.skip_missing_secrets }}
+        run: |
+          set -o pipefail
+          args=(
+            python3 .notebook-runner/scripts/notebook_runner/run_notebooks.py
+            --repo-root .
+            --glob "$INPUT_NOTEBOOK_GLOB"
+            --install-mode "$INPUT_INSTALL_MODE"
+            --python "$INPUT_PYTHON"
+            --timeout "$INPUT_CELL_TIMEOUT"
+            --failed-dir .notebook-failures
+            --keep-going
+          )
+          if [ -n "$INPUT_NOTEBOOKS" ]; then
+            args+=(--notebooks "$INPUT_NOTEBOOKS")
+          fi
+          if [ -n "$INPUT_SKIP" ]; then
+            args+=(--skip "$INPUT_SKIP")
+          fi
+          if [ -n "$INPUT_OVERRIDE_PACKAGE" ]; then
+            args+=(--override-package "$INPUT_OVERRIDE_PACKAGE")
+          fi
+          if [ "$INPUT_SKIP_MISSING_SECRETS" = "true" ]; then
+            args+=(--skip-missing-secrets)
+          fi
+          "${args[@]}" 2>&1 | tee notebook_test_output.txt
+
+      - name: Save model cache
+        if: inputs.enable_model_cache && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/model_cache
+          key: model-cache-${{ hashFiles('model_cache/**') }}
+          enableCrossOsArchive: true
+
+      - name: Upload failed notebook copies
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failed-notebooks
+          path: .notebook-failures/*.failed.ipynb
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Report failure
+        if: inputs.report_failure && (failure() || cancelled())
+        uses: ./.notebook-runner/.github/actions/report-nightly-failure
+        with:
+          issue-title: ${{ inputs.issue_title }}
+          log-file: notebook_test_output.txt

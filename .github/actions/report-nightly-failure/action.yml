@@ -1,0 +1,78 @@
+name: "Report nightly failure"
+description: "Open or update a nightly-failure tracking issue with parsed FAILED lines from a test log."
+
+inputs:
+  issue-title:
+    description: "Exact title of the tracking issue to create or comment on."
+    required: true
+  log-file:
+    description: "Path to the captured test output file to scan for FAILED lines."
+    required: false
+    default: "test_output.txt"
+  extra-header:
+    description: "Optional extra metadata line(s) included after the Run URL (e.g. 'Python: 3.12')."
+    required: false
+    default: ""
+  label:
+    description: "Issue label used to find and tag tracking issues."
+    required: false
+    default: "nightly-failure"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Open or update tracking issue on failure
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        ISSUE_TITLE: ${{ inputs.issue-title }}
+        LOG_FILE: ${{ inputs.log-file }}
+        EXTRA_HEADER: ${{ inputs.extra-header }}
+        ISSUE_LABEL: ${{ inputs.label }}
+      with:
+        script: |
+          const fs = require("fs");
+          const logFile = process.env.LOG_FILE || "test_output.txt";
+          let failedLines = "(no FAILED lines parsed; see logs)";
+          try {
+            const text = fs.readFileSync(logFile, "utf-8");
+            const lines = text.split("\n").filter(l => l.startsWith("FAILED "));
+            if (lines.length > 0) failedLines = lines.join("\n");
+          } catch (e) { /* output file missing — fall through to default */ }
+
+          const title = process.env.ISSUE_TITLE;
+          const label = process.env.ISSUE_LABEL || "nightly-failure";
+          const extra = (process.env.EXTRA_HEADER || "").trim();
+
+          const { data: issues } = await github.rest.issues.listForRepo({
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            state: "open",
+            labels: [label],
+          });
+
+          const runUrl =
+            `${context.serverUrl}/${context.repo.owner}/` +
+            `${context.repo.repo}/actions/runs/${context.runId}`;
+          const header = extra ? `Run: ${runUrl}\n${extra}` : `Run: ${runUrl}`;
+          const body =
+            `${header}\n\n` +
+            `\`\`\`\n${failedLines}\n\`\`\`\n\n` +
+            `See logs for full output.`;
+
+          const existing = issues.find(i => i.title === title);
+          if (existing) {
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: existing.number,
+              body,
+            });
+          } else {
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body,
+              labels: [label],
+            });
+          }

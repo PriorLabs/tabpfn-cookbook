@@ -1,7 +1,6 @@
 name: Test Notebooks
 
-# Executes cookbook notebooks headlessly via the shared reusable workflow in
-# PriorLabs/.github.
+# Executes cookbook notebooks headlessly via the reusable workflow in this repo.
 #
 # - Pull requests: runs only .ipynb files added or modified in the PR.
 #   External fork PRs (no secrets) cleanly skip API-token notebooks.
@@ -16,7 +15,9 @@ on:
   pull_request:
     paths:
       - "notebooks/**/*.ipynb"
+      - "scripts/notebook_runner/**"
       - ".github/workflows/test-notebooks.yml"
+      - ".github/workflows/_reusable-test-notebooks.yml"
   schedule:
     - cron: "0 4 */2 * *"
   workflow_dispatch:
@@ -41,7 +42,7 @@ permissions:
 jobs:
   test-pr-notebooks:
     if: github.event_name == 'pull_request'
-    uses: PriorLabs/.github/.github/workflows/test-notebooks.yml@main
+    uses: ./.github/workflows/_reusable-test-notebooks.yml
     with:
       notebook_glob: "notebooks/**/*.ipynb"
       changed_only: true
@@ -51,11 +52,12 @@ jobs:
       cell_timeout_seconds: 900
       skip_missing_secrets: true
       report_failure: false
+      shared_ref: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.head_ref || 'main' }}
     secrets: inherit
 
   test-all-notebooks:
     if: github.event_name != 'pull_request'
-    uses: PriorLabs/.github/.github/workflows/test-notebooks.yml@main
+    uses: ./.github/workflows/_reusable-test-notebooks.yml
     with:
       notebook_glob: "notebooks/**/*.ipynb"
       notebooks: ${{ inputs.notebooks || '' }}
@@ -68,4 +70,5 @@ jobs:
       api_url: ${{ inputs.api_url || '' }}
       report_failure: true
       issue_title: "Scheduled cookbook notebook test run failed"
+      shared_ref: ${{ github.ref_name }}
     secrets: inherit
