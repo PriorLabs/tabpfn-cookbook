@@ -99,7 +99,8 @@ jobs:
       - name: Checkout caller repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          fetch-depth: ${{ inputs.changed_only && 0 || 1 }}
+          # Note: '0' must be quoted because numeric 0 is falsy in GH Actions expressions.
+          fetch-depth: ${{ inputs.changed_only && '0' || '1' }}
 
       - name: Checkout shared notebook runner
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -133,6 +134,7 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
+          git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE_SHA"
           CHANGED=$(git diff --name-only --diff-filter=AM "$BASE_SHA"...HEAD -- '*.ipynb' | tr '\n' ',' | sed 's/,$//')
           echo "notebooks=$CHANGED" >> "$GITHUB_OUTPUT"
           echo "Changed notebooks: ${CHANGED:-<none>}"
