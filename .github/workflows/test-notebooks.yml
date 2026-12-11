@@ -1,0 +1,71 @@
+name: Test Notebooks
+
+# Executes cookbook notebooks headlessly via the shared reusable workflow in
+# PriorLabs/.github.
+#
+# - Pull requests: runs only .ipynb files added or modified in the PR.
+#   External fork PRs (no secrets) cleanly skip API-token notebooks.
+# - Scheduled (every 2 days) & manual dispatch: runs all notebooks on GPU and
+#   opens/updates a `nightly-failure` issue on failure or timeout.
+#
+# Prerequisite repo secrets (Settings -> Secrets and variables -> Actions):
+#   - HF_TOKEN (read-only Hugging Face token for gated TabPFN weights)
+#   - TABPFN_TOKEN (CI service-account token for tabpfn-client notebooks)
+
+on:
+  pull_request:
+    paths:
+      - "notebooks/**/*.ipynb"
+      - ".github/workflows/test-notebooks.yml"
+  schedule:
+    - cron: "0 4 */2 * *"
+  workflow_dispatch:
+    inputs:
+      notebooks:
+        description: "Optional comma-separated notebook paths to run (empty = all)."
+        type: string
+        default: ""
+      skip:
+        description: "Optional comma-separated notebook stems/paths to skip."
+        type: string
+        default: "pretrain_nanotabpfn,pretrain_nanotabpfn_teaching"
+      api_url:
+        description: "Optional TABPFN_CLIENT_API_URL override (e.g. staging vs prod)."
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  test-pr-notebooks:
+    if: github.event_name == 'pull_request'
+    uses: PriorLabs/.github/.github/workflows/test-notebooks.yml@main
+    with:
+      notebook_glob: "notebooks/**/*.ipynb"
+      changed_only: true
+      install_mode: "sandbox"
+      runner: "ubuntu-22.04-4core-gpu"
+      timeout_minutes: 60
+      cell_timeout_seconds: 900
+      skip_missing_secrets: true
+      report_failure: false
+    secrets: inherit
+
+  test-all-notebooks:
+    if: github.event_name != 'pull_request'
+    uses: PriorLabs/.github/.github/workflows/test-notebooks.yml@main
+    with:
+      notebook_glob: "notebooks/**/*.ipynb"
+      notebooks: ${{ inputs.notebooks || '' }}
+      skip: ${{ inputs.skip || 'pretrain_nanotabpfn,pretrain_nanotabpfn_teaching' }}
+      install_mode: "sandbox"
+      runner: "ubuntu-22.04-4core-gpu"
+      timeout_minutes: 120
+      cell_timeout_seconds: 900
+      skip_missing_secrets: false
+      api_url: ${{ inputs.api_url || '' }}
+      report_failure: true
+      issue_title: "Scheduled cookbook notebook test run failed"
+    secrets: inherit
