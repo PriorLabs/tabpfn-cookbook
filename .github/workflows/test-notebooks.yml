@@ -1,169 +1,223 @@
 name: Test Notebooks
 
-# Executes cookbook notebooks headlessly via the reusable workflow in this repo.
+# Runs notebooks with `scripts/rerun_notebooks.py --check`: each one in a fresh
+# environment built from its own `pip install` lines, so it gets the latest PyPI
+# releases, as on Colab. The full set includes TabPFN's demo notebook from
+# TabPFN main, the copy its README's Colab badge opens.
 #
-# - Pull requests: runs only .ipynb files added or modified in the PR.
-#   External fork PRs (no secrets) cleanly skip API-token notebooks.
-# - Scheduled (daily 5s CPU gate): queries PyPI for latest versions of
-#   first-party packages (`tabpfn`, `tabpfn-client`, `tabpfn-extensions`,
-#   `tabpfn-time-series`). Only launches the GPU run when a first-party PyPI
-#   version changed since the last run, or on the biweekly fallback (1st & 15th
-#   of each month) to catch 3rd-party / API backend / dataset drift.
-# - Manual dispatch (`workflow_dispatch`): always runs immediately.
+# - Pull requests: the notebooks the PR adds or changes. A change to the runner
+#   also runs quickstart. Fork PRs get no secrets, so the job is skipped there.
+# - Daily: the full set when a first-party package has a PyPI release that has
+#   not passed here yet, and on the 1st and 15th of each month regardless.
+# - Manual: the full set, or the slugs given.
 #
-# Prerequisite repo secrets (Settings -> Secrets and variables -> Actions):
-#   - HF_TOKEN (read-only Hugging Face token for gated TabPFN weights)
-#   - TABPFN_TOKEN (CI service-account token for tabpfn-client notebooks)
+# Needs the repository secrets HF_TOKEN and TABPFN_TOKEN.
 
 on:
   pull_request:
     paths:
-      - "notebooks/**/*.ipynb"
-      - "scripts/notebook_runner/**"
+      - "**.ipynb"
+      - "scripts/rerun_notebooks.py"
+      - "scripts/_execute_notebook.py"
+      - "scripts/colab_shim/**"
       - ".github/workflows/test-notebooks.yml"
-      - ".github/workflows/_reusable-test-notebooks.yml"
   schedule:
-    # Daily 5-second CPU check; GPU job only runs on first-party PyPI release
-    # or on the 1st and 15th of each month (biweekly fallback).
     - cron: "0 4 * * *"
   workflow_dispatch:
     inputs:
-      notebooks:
-        description: "Optional comma-separated notebook paths to run (empty = all)."
-        type: string
-        default: ""
-      skip:
-        description: "Optional comma-separated notebook stems/paths to skip."
-        type: string
-        default: "pretrain_nanotabpfn,pretrain_nanotabpfn_teaching"
-      api_url:
-        description: "Optional TABPFN_CLIENT_API_URL override (e.g. staging vs prod)."
+      slugs:
+        description: "Space-separated notebook slugs to run (empty: the full set)."
         type: string
         default: ""
 
 permissions:
   contents: read
-  issues: write
+
+concurrency:
+  group: test-notebooks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test-pr-notebooks:
-    if: github.event_name == 'pull_request'
-    uses: ./.github/workflows/_reusable-test-notebooks.yml
-    with:
-      notebook_glob: "notebooks/**/*.ipynb"
-      changed_only: true
-      install_mode: "sandbox"
-      runner: "ubuntu-22.04-4core-gpu"
-      timeout_minutes: 60
-      cell_timeout_seconds: 900
-      skip_missing_secrets: true
-      report_failure: false
-      shared_ref: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.head_ref || 'main' }}
-    secrets: inherit
-
-  check-trigger:
-    name: Check first-party PyPI versions
-    if: github.event_name != 'pull_request'
+  plan:
+    name: Select notebooks
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      should_run: ${{ steps.gate.outputs.should_run }}
-      reason: ${{ steps.gate.outputs.reason }}
+      args: ${{ steps.plan.outputs.args }}
+      versions: ${{ steps.plan.outputs.versions }}
     steps:
-      - name: Restore last tested PyPI version fingerprint
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          persist-credentials: false
+
+      - name: Restore the PyPI versions of the last green run
         if: github.event_name == 'schedule'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .pypi-versions
-          key: first-party-pypi-
-          restore-keys: |
-            first-party-pypi-
+          key: first-party-pypi-none
+          restore-keys: first-party-pypi-
 
-      - name: Check whether GPU run is needed
-        id: gate
-        shell: bash
+      - name: Plan
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SLUGS: ${{ inputs.slugs }}
         run: |
-          if [ "${{ github.event_name }}" != "schedule" ]; then
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
-            echo "reason=manual-dispatch" >> "$GITHUB_OUTPUT"
-            echo "Manual dispatch — running GPU notebook suite."
-            exit 0
+          set -euof pipefail
+          shopt -s inherit_errexit
+          # Long trainings, not tested here.
+          skip=(pretrain_nanotabpfn pretrain_nanotabpfn_teaching)
+          full_set=(--all --path .external/TabPFN_Demo_Local.ipynb)
+          for slug in "${skip[@]}"; do full_set+=(--skip "$slug"); done
+          args=()
+          case "$EVENT" in
+            pull_request)
+              while IFS= read -r path; do
+                [[ -z "$path" || " ${skip[*]} " == *" $(basename "$path" .ipynb) "* ]] && continue
+                args+=(--path "$path")
+              done < <(git diff --name-only --diff-filter=AMR "$BASE_SHA"...HEAD -- '*.ipynb')
+              if ! git diff --quiet "$BASE_SHA"...HEAD -- scripts/rerun_notebooks.py \
+                  scripts/_execute_notebook.py scripts/colab_shim .github/workflows/test-notebooks.yml; then
+                args+=(--slug quickstart)
+              fi
+              ;;
+            workflow_dispatch)
+              if [ -n "$SLUGS" ]; then
+                for slug in $SLUGS; do args+=(--slug "$slug"); done
+              else
+                args=("${full_set[@]}")
+              fi
+              ;;
+            schedule)
+              versions=$(for pkg in tabpfn tabpfn-client tabpfn-extensions tabpfn-time-series; do
+                curl -fsS --retry 3 "https://pypi.org/pypi/$pkg/json" | jq -r --arg p "$pkg" '"\($p)==\(.info.version)"'
+              done)
+              echo "PyPI now:"; echo "$versions"
+              echo "Last green run:"; cat .pypi-versions/versions.txt 2>/dev/null || echo "<none>"
+              {
+                echo "versions<<EOF"; echo "$versions"; echo "EOF"
+              } >> "$GITHUB_OUTPUT"
+              if [ "$versions" != "$(cat .pypi-versions/versions.txt 2>/dev/null)" ] \
+                  || [ "$(date -u +%d)" = 01 ] || [ "$(date -u +%d)" = 15 ]; then
+                args=("${full_set[@]}")
+              fi
+              ;;
+          esac
+          echo "Runner arguments: ${args[*]:-<none, nothing to run>}"
+          {
+            echo "args<<EOF"
+            if [ ${#args[@]} -gt 0 ]; then printf '%s\n' "${args[@]}"; fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  notebooks:
+    name: Run notebooks
+    needs: plan
+    # Fork PRs get no secrets, so they cannot run these notebooks.
+    if: >-
+      needs.plan.outputs.args != '' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-22.04-4core-gpu
+    timeout-minutes: 120
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      TABPFN_TOKEN: ${{ secrets.TABPFN_TOKEN }}
+      TABPFN_DEMO_BACKEND: local
+      HF_HUB_DISABLE_XET: "1"
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Check secrets
+        run: |
+          missing=""
+          [ -n "$HF_TOKEN" ] || missing="$missing HF_TOKEN"
+          [ -n "$TABPFN_TOKEN" ] || missing="$missing TABPFN_TOKEN"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secrets:$missing"
+            exit 1
           fi
 
-          python3 - <<'PY'
-          import datetime
-          import hashlib
-          import json
-          import os
-          import pathlib
-          import urllib.request
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
 
-          packages = [
-              "tabpfn",
-              "tabpfn-client",
-              "tabpfn-extensions",
-              "tabpfn-time-series",
-          ]
-          versions = {}
-          for pkg in packages:
-              url = f"https://pypi.org/pypi/{pkg}/json"
-              with urllib.request.urlopen(url, timeout=15) as resp:
-                  data = json.load(resp)
-              versions[pkg] = data["info"]["version"]
+      - name: Download TabPFN's demo notebook
+        if: contains(needs.plan.outputs.args, '.external/')
+        run: |
+          mkdir -p .external
+          curl -fsS --retry 3 -o .external/TabPFN_Demo_Local.ipynb \
+            https://raw.githubusercontent.com/PriorLabs/TabPFN/main/examples/notebooks/TabPFN_Demo_Local.ipynb
 
-          current = "\n".join(f"{k}={v}" for k, v in versions.items()) + "\n"
-          digest = hashlib.sha256(current.encode()).hexdigest()[:16]
+      - name: Run notebooks
+        env:
+          PLAN_ARGS: ${{ needs.plan.outputs.args }}
+        run: |
+          readarray -t args <<< "$PLAN_ARGS"
+          uv run python scripts/rerun_notebooks.py --check --keep-going --timeout 900 "${args[@]}"
 
-          cache_file = pathlib.Path(".pypi-versions/fingerprint.txt")
-          previous = cache_file.read_text() if cache_file.exists() else ""
+      - name: Upload partially executed notebooks
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failed-notebooks
+          path: .rerun/*.failed.ipynb
+          if-no-files-found: ignore
+          retention-days: 14
 
-          today_day = datetime.datetime.now(datetime.timezone.utc).day
-          biweekly_fallback = today_day in (1, 15)
-          changed = current != previous
+  record-versions:
+    name: Record the PyPI versions that passed
+    needs: [plan, notebooks]
+    if: github.event_name == 'schedule' && needs.notebooks.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          VERSIONS: ${{ needs.plan.outputs.versions }}
+        run: mkdir -p .pypi-versions && printf '%s\n' "$VERSIONS" > .pypi-versions/versions.txt
 
-          should_run = changed or biweekly_fallback
-          reason = (
-              "first-party-pypi-updated"
-              if changed
-              else ("biweekly-fallback" if biweekly_fallback else "no-change")
-          )
-
-          print("Current first-party PyPI versions:\n" + current.strip())
-          print(f"Previous cached:\n{previous.strip() or '<none>'}")
-          print(f"Decision: should_run={should_run} (reason={reason})")
-
-          if should_run:
-              cache_file.parent.mkdir(parents=True, exist_ok=True)
-              cache_file.write_text(current)
-
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"should_run={'true' if should_run else 'false'}\n")
-              out.write(f"reason={reason}\n")
-              out.write(f"cache_key=first-party-pypi-{digest}\n")
-          PY
-
-      - name: Save updated PyPI version fingerprint
-        if: github.event_name == 'schedule' && steps.gate.outputs.should_run == 'true' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .pypi-versions
-          key: ${{ steps.gate.outputs.cache_key }}
+          key: first-party-pypi-${{ github.run_id }}
 
-  test-all-notebooks:
-    needs: check-trigger
-    if: github.event_name != 'pull_request' && needs.check-trigger.outputs.should_run == 'true'
-    uses: ./.github/workflows/_reusable-test-notebooks.yml
-    with:
-      notebook_glob: "notebooks/**/*.ipynb"
-      notebooks: ${{ inputs.notebooks || '' }}
-      skip: ${{ inputs.skip || 'pretrain_nanotabpfn,pretrain_nanotabpfn_teaching' }}
-      install_mode: "sandbox"
-      runner: "ubuntu-22.04-4core-gpu"
-      timeout_minutes: 120
-      cell_timeout_seconds: 900
-      skip_missing_secrets: false
-      api_url: ${{ inputs.api_url || '' }}
-      report_failure: true
-      issue_title: "Scheduled cookbook notebook test run failed"
-      shared_ref: ${{ github.ref_name }}
-    secrets: inherit
+  report:
+    name: Report failure
+    needs: [plan, notebooks]
+    if: >-
+      always() && github.event_name != 'pull_request' &&
+      (contains(fromJSON('["failure", "cancelled"]'), needs.plan.result) ||
+       contains(fromJSON('["failure", "cancelled"]'), needs.notebooks.result))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the tracking issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const title = "Notebook test run failed";
+            const label = "nightly-failure";
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = `${context.eventName} run failed: ${runUrl}`;
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              ...context.repo, state: "open", labels: label,
+            });
+            const existing = issues.find((issue) => issue.title === title);
+            if (existing) {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: existing.number, body });
+              return;
+            }
+            try {
+              await github.rest.issues.createLabel({ ...context.repo, name: label, color: "b60205" });
+            } catch (error) {
+              if (error.status !== 422) throw error;  // 422: the label exists
+            }
+            await github.rest.issues.create({ ...context.repo, title, body, labels: [label] });
