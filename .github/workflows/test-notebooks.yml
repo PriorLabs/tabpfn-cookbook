@@ -4,8 +4,12 @@ name: Test Notebooks
 #
 # - Pull requests: runs only .ipynb files added or modified in the PR.
 #   External fork PRs (no secrets) cleanly skip API-token notebooks.
-# - Scheduled (every 2 days) & manual dispatch: runs all notebooks on GPU and
-#   opens/updates a `nightly-failure` issue on failure or timeout.
+# - Scheduled (daily 5s CPU gate): queries PyPI for latest versions of
+#   first-party packages (`tabpfn`, `tabpfn-client`, `tabpfn-extensions`,
+#   `tabpfn-time-series`). Only launches the GPU run when a first-party PyPI
+#   version changed since the last run, or on the biweekly fallback (1st & 15th
+#   of each month) to catch 3rd-party / API backend / dataset drift.
+# - Manual dispatch (`workflow_dispatch`): always runs immediately.
 #
 # Prerequisite repo secrets (Settings -> Secrets and variables -> Actions):
 #   - HF_TOKEN (read-only Hugging Face token for gated TabPFN weights)
@@ -19,7 +23,9 @@ on:
       - ".github/workflows/test-notebooks.yml"
       - ".github/workflows/_reusable-test-notebooks.yml"
   schedule:
-    - cron: "0 4 */2 * *"
+    # Daily 5-second CPU check; GPU job only runs on first-party PyPI release
+    # or on the 1st and 15th of each month (biweekly fallback).
+    - cron: "0 4 * * *"
   workflow_dispatch:
     inputs:
       notebooks:
@@ -55,8 +61,97 @@ jobs:
       shared_ref: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.head_ref || 'main' }}
     secrets: inherit
 
-  test-all-notebooks:
+  check-trigger:
+    name: Check first-party PyPI versions
     if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+      reason: ${{ steps.gate.outputs.reason }}
+    steps:
+      - name: Restore last tested PyPI version fingerprint
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .pypi-versions
+          key: first-party-pypi-
+          restore-keys: |
+            first-party-pypi-
+
+      - name: Check whether GPU run is needed
+        id: gate
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "reason=manual-dispatch" >> "$GITHUB_OUTPUT"
+            echo "Manual dispatch — running GPU notebook suite."
+            exit 0
+          fi
+
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import urllib.request
+
+          packages = [
+              "tabpfn",
+              "tabpfn-client",
+              "tabpfn-extensions",
+              "tabpfn-time-series",
+          ]
+          versions = {}
+          for pkg in packages:
+              url = f"https://pypi.org/pypi/{pkg}/json"
+              with urllib.request.urlopen(url, timeout=15) as resp:
+                  data = json.load(resp)
+              versions[pkg] = data["info"]["version"]
+
+          current = "\n".join(f"{k}={v}" for k, v in versions.items()) + "\n"
+          digest = hashlib.sha256(current.encode()).hexdigest()[:16]
+
+          cache_file = pathlib.Path(".pypi-versions/fingerprint.txt")
+          previous = cache_file.read_text() if cache_file.exists() else ""
+
+          today_day = datetime.datetime.now(datetime.timezone.utc).day
+          biweekly_fallback = today_day in (1, 15)
+          changed = current != previous
+
+          should_run = changed or biweekly_fallback
+          reason = (
+              "first-party-pypi-updated"
+              if changed
+              else ("biweekly-fallback" if biweekly_fallback else "no-change")
+          )
+
+          print("Current first-party PyPI versions:\n" + current.strip())
+          print(f"Previous cached:\n{previous.strip() or '<none>'}")
+          print(f"Decision: should_run={should_run} (reason={reason})")
+
+          if should_run:
+              cache_file.parent.mkdir(parents=True, exist_ok=True)
+              cache_file.write_text(current)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"should_run={'true' if should_run else 'false'}\n")
+              out.write(f"reason={reason}\n")
+              out.write(f"cache_key=first-party-pypi-{digest}\n")
+          PY
+
+      - name: Save updated PyPI version fingerprint
+        if: github.event_name == 'schedule' && steps.gate.outputs.should_run == 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .pypi-versions
+          key: ${{ steps.gate.outputs.cache_key }}
+
+  test-all-notebooks:
+    needs: check-trigger
+    if: github.event_name != 'pull_request' && needs.check-trigger.outputs.should_run == 'true'
     uses: ./.github/workflows/_reusable-test-notebooks.yml
     with:
       notebook_glob: "notebooks/**/*.ipynb"
