@@ -51,6 +51,23 @@ jobs:
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
           persist-credentials: false
 
+      - name: Check secrets
+        # Fork PRs get no secrets; their notebook job is skipped below.
+        if: >-
+          github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          TABPFN_TOKEN: ${{ secrets.TABPFN_TOKEN }}
+        run: |
+          missing=""
+          [ -n "$HF_TOKEN" ] || missing="$missing HF_TOKEN"
+          [ -n "$TABPFN_TOKEN" ] || missing="$missing TABPFN_TOKEN"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secrets:$missing"
+            exit 1
+          fi
+
       - name: Restore the PyPI versions of the last green run
         if: github.event_name == 'schedule'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -132,16 +149,6 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
-
-      - name: Check secrets
-        run: |
-          missing=""
-          [ -n "$HF_TOKEN" ] || missing="$missing HF_TOKEN"
-          [ -n "$TABPFN_TOKEN" ] || missing="$missing TABPFN_TOKEN"
-          if [ -n "$missing" ]; then
-            echo "::error::Missing repository secrets:$missing"
-            exit 1
-          fi
 
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
