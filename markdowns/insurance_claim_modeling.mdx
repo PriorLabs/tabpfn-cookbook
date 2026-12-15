@@ -141,7 +141,7 @@ A model that looks good on one split can look worse on another, so each portfoli
 
 | Split | Portfolios | What the test set is |
 |---|---|---|
-| **Time** | Spain | The 2024 policies; the models learn from 2022–2023. This is how a tariff is used. |
+| **Time** | Spain | The 2024 policies, renewals included; the models learn from 2022–2023. This is how a tariff is used. |
 | **Policyholder** | Spain | 25% of the policyholders, with all their years. |
 | **Grouped** | France | 25% of the policies. The data has no policy id, but 38% of its rows share all nine rating factors with another row; such rows stay on the same side. |
 | **Region** | France, Belgium | 25% of the regions (France) or postcodes (Belgium): places the models have not seen. |
@@ -231,7 +231,7 @@ def tabpfn_two_stage(X, years, claims, cost):
 
 ### GLM baselines
 
-The GLM is the pricing standard: a Tweedie model as one-stage, and a Poisson frequency model times a Gamma severity model as two-stage. It needs more preparation than TabPFN-4. A GLM is linear, so numeric columns are cut into ten bins and text columns are one-hot encoded; the exposure is the weight of the row. Each GLM picks the best of seven regularisation strengths on the validation rows.
+The GLM is the pricing standard: a Tweedie model as one-stage, and a Poisson frequency model times a Gamma severity model as two-stage. It needs more preparation than TabPFN-4. A GLM is linear, so numeric columns are cut into ten bins and text columns are one-hot encoded; the exposure is the weight of the row. Each GLM picks the best of seven regularisation strengths on the validation rows. A production tariff would go further, with hand-made bands, splines and interactions.
 
 ```python
 PENALTIES = [1e-4, 1e-3, 1e-2, 1e-1, 1, 10, 100]
@@ -387,11 +387,11 @@ Belgium, Random               0.290           0.292                0.298        
 
 ### Calibration
 
-**In five of the eight tests the one-stage recipe is as well calibrated as the GLMs:** its price level is within 6% of 1.0. In the other three it is more than 20% too high. In that case use the two-stage recipe, or scale the premiums by one factor: actual over predicted cost on held-out policies.
+**In five of the eight tests the one-stage recipe is as well calibrated as the GLMs:** its price level is within 6% of 1.0. In the other three it is more than 20% too high. In that case use the two-stage recipe, or scale the premiums by one factor: actual over predicted cost on a separate calibration sample. Then check the result on test data you have not touched.
 
 **The two-stage recipe is better still.** Its price level is 8% from 1.0 on average, like both GLMs and against 14% for the one-stage recipe, with no correction factor. Its Tweedie deviance, in the table below, is level with or below both GLMs in every test.
 
-Where all four models are too low together (Spain by time, France at random), the test policies cost more per year than the training policies; see the table of the eight tests.
+**One large loss can move the price level of a test.** On the French random split a single policy holds 23% of the claim cost in the test set, and all four models are too low there. On the Spanish time split all four are a few percent low because a year of cover cost more in 2024 than in 2022–2023.
 
 ```python
 pd.concat({"Price level": levels, "Tweedie deviance": by_test("Tweedie deviance")}, axis=1).round(2)
@@ -465,6 +465,7 @@ premium = price(X_new)  # expected claim cost per year of cover
 price = tabpfn_one_stage(X_train, years_train, cost_train)  # no claim counts needed
 ```
 
+- **Confirm that you may send the data.** The recipes run on the Prior Labs API, so the policy data leaves your environment. Send only the columns the model needs.
 - **Keep the exposure out of `X`.** It goes in as the weight and into the target, never as a feature.
 - **Test the way you will use the model.** A tariff prices next year's policies, so hold out the latest year if you have one.
 - **Check the price level.** Compare total predicted cost with total actual cost on held-out policies, as for any pricing model.
