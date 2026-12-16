@@ -31,7 +31,7 @@ colab_url: https://colab.research.google.com/github/PriorLabs/tabpfn-cookbook/bl
 {/* cookbook-colab:end process_markdown.py */}
 </div>
 {/* cookbook-meta:end process_markdown.py */}
-*TabPFN-4 is not a time series model. It still forecasts day-ahead power prices on par with Chronos-3, with no GPU, no training and no feature engineering.*
+*TabPFN-4 is not a time series model. It still forecasts day-ahead power prices on par with Chronos-3, through one API call: nothing to host, nothing to train, no feature engineering.*
 
 Power traders bid today for every hour of tomorrow. When they bid, they know the prices up to today and the published forecasts of load and of wind and solar output for tomorrow.
 
@@ -70,6 +70,7 @@ import sdm
 import tabpfn_client
 import torch
 from chronos import Chronos3Pipeline
+from IPython.display import clear_output
 from tabpfn_time_series import TabPFNMode, TabPFNTSPipeline, TimeSeriesDataFrame
 
 %config InlineBackend.figure_format = "retina"
@@ -118,7 +119,7 @@ plt.show()
 
 ## The recipe
 
-This cell forecasts one delivery day. TabPFN-TS needs the history and the values known for the delivery day. It builds its own features (see the [tabpfn-time-series](https://github.com/PriorLabs/tabpfn-time-series) repo), so none are built by hand. `model_path` selects TabPFN-4; the default is TabPFN-3.5.
+This cell forecasts one delivery day with one API call: there is no model to host and no GPU to run. TabPFN-TS needs the history and the values known for the delivery day. It builds its own features (see the [tabpfn-time-series](https://github.com/PriorLabs/tabpfn-time-series) repo), so none are built by hand. `model_path` selects TabPFN-4; the default is TabPFN-3.5.
 
 ```python
 CONTEXT_HOURS = 8192
@@ -178,11 +179,12 @@ def window(day):
 
 
 def forecast_test_weeks(forecast):
-    """Run `forecast` on each test week, printing the number of weeks done."""
-    weeks = []
-    for number, week in enumerate(TEST_WEEKS, start=1):
+    """Run `forecast` on each test week, showing the days done and the time taken."""
+    start, weeks = time.time(), []
+    for week in TEST_WEEKS:
         weeks.append(forecast(pd.date_range(week, periods=7)))
-        print(f"{number}/{len(TEST_WEEKS)}", end=" ", flush=True)
+        clear_output(wait=True)
+        print(f"{7 * len(weeks)} of {len(TEST_DAYS)} days forecast in {time.time() - start:.0f} s")
     return pd.concat(weeks)
 
 
@@ -209,7 +211,7 @@ tabpfn_q = forecast_test_weeks(forecast_tabpfn)
 ```
 
 ```console
-1/12 2/12 3/12 4/12 5/12 6/12 7/12 8/12 9/12 10/12 11/12 12/12
+84 of 84 days forecast in 110 s
 ```
 
 ## Accuracy
@@ -262,7 +264,7 @@ The bands are narrow on the calm days. On Sunday 29 October the price stays near
 
 ## How it compares with other models
 
-We run two other foundation models on the same 84 days, with the same history and the same two forecasts. Both run on your machine.
+We run two other foundation models on the same 84 days, with the same history and the same two forecasts. Both are open models that you host yourself; here they run on this machine's GPU.
 
 - [**Chronos-3**](https://huggingface.co/amazon/chronos-3-large) is Amazon's time series foundation model. It reads the raw series, as TabPFN-TS does.
 - [**Kumo Tabular**](https://huggingface.co/nvidia/Kumo-Tabular) is NVIDIA's tabular foundation model. It reads a table, so we build its features by hand.
@@ -297,7 +299,7 @@ chronos_q = forecast_test_weeks(forecast_chronos)
 ```
 
 ```console
-1/12 2/12 3/12 4/12 5/12 6/12 7/12 8/12 9/12 10/12 11/12 12/12
+84 of 84 days forecast in 50 s
 ```
 
 ### Kumo Tabular
@@ -343,7 +345,7 @@ kumo_q = forecast_test_weeks(forecast_kumo)
 ```
 
 ```console
-1/12 2/12 3/12 4/12 5/12 6/12 7/12 8/12 9/12 10/12 11/12 12/12
+84 of 84 days forecast in 77 s
 ```
 
 ### Results
@@ -398,6 +400,6 @@ Test weeks with the lowest MAE: {'TabPFN-4': 7, 'Chronos-3': 5}
 ## Takeaways
 
 - **A tabular model that forecasts.** TabPFN-4 is not a dedicated time series model. With TabPFN-TS it is level with Chronos-3 and ahead of Kumo Tabular on these weeks.
-- **No feature engineering, no training, no GPU.** One API fit per day on the raw prices and the two forecasts gives the full quantile forecast.
+- **Nothing to host.** The forecast is one API call per day on the raw prices and the two forecasts: no GPU, no model serving, no training, no feature engineering. Chronos-3 and Kumo Tabular ran on a local GPU, and Kumo Tabular needed a hand-built feature table.
 - **Backtest before you trade.** 12 weeks are a small sample, and the dataset is public, so a pretrained model may have seen it. Check at least a year of your own market.
 - **Adapt it.** Put your own series and drivers into the recipe, and edit `TEST_WEEKS` to backtest a longer period. To see why the model forecasts what it does, see the [time series interpretability](https://docs.priorlabs.ai/cookbook/time_series_interpretability) cookbook.
