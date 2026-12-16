@@ -179,12 +179,13 @@ def window(day):
 
 
 def forecast_test_weeks(forecast):
-    """Run `forecast` on each test week, showing the days done and the time taken."""
+    """Run `forecast` on each test week, showing the days done and the time taken while it runs."""
     start, weeks = time.time(), []
     for week in TEST_WEEKS:
         weeks.append(forecast(pd.date_range(week, periods=7)))
         clear_output(wait=True)
         print(f"{7 * len(weeks)} of {len(TEST_DAYS)} days forecast in {time.time() - start:.0f} s")
+    clear_output()
     return pd.concat(weeks)
 
 
@@ -208,10 +209,6 @@ def forecast_tabpfn(days):
 
 
 tabpfn_q = forecast_test_weeks(forecast_tabpfn)
-```
-
-```console
-84 of 84 days forecast in 110 s
 ```
 
 ## Accuracy
@@ -298,10 +295,6 @@ def forecast_chronos(days):
 chronos_q = forecast_test_weeks(forecast_chronos)
 ```
 
-```console
-84 of 84 days forecast in 50 s
-```
-
 ### Kumo Tabular
 
 The table has one row per hour: the calendar, the two forecasts, and what is known at the auction (lagged prices and forecasts, yesterday's daily statistics, and the delivery day's forecast statistics). The model reads the 8,192 rows before a test week and predicts the week's 168 rows. `num_estimators=4` keeps the run short. We also tried a shorter and a longer feature table; this one gave Kumo Tabular its lowest error on these days.
@@ -342,10 +335,6 @@ def forecast_kumo(days):
 
 
 kumo_q = forecast_test_weeks(forecast_kumo)
-```
-
-```console
-84 of 84 days forecast in 77 s
 ```
 
 ### Results
