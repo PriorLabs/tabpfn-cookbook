@@ -35,11 +35,11 @@ colab_url: https://colab.research.google.com/github/PriorLabs/tabpfn-cookbook/bl
 
 Power traders bid today for every hour of tomorrow. When they bid, they know the prices up to today and the published forecasts of load and of wind and solar output for tomorrow.
 
-This notebook forecasts German day-ahead prices with [**TabPFN-TS**](https://docs.priorlabs.ai/capabilities/forecasting) running on [TabPFN-4](https://priorlabs.ai/technical-reports/tabpfn-4-preview) through the Prior Labs API. TabPFN-4 is a foundation model for tables, not a dedicated time series model: TabPFN-TS turns the series into a table, and TabPFN-4 predicts from it. The last section runs two other models for this use case on the same test days: **Chronos-3**, a time series foundation model, and **Kumo Tabular**, a tabular foundation model.
+This notebook forecasts German day-ahead prices with [**TabPFN-TS**](https://docs.priorlabs.ai/capabilities/forecasting) on [TabPFN-4](https://priorlabs.ai/technical-reports/tabpfn-4-preview) through the Prior Labs API. TabPFN-4 is a tabular model, not a dedicated time series model: TabPFN-TS turns the series into a table for it. The last section runs two other models on the same test days: **Chronos-3** and **Kumo Tabular**.
 
 - **Data:** hourly EPEX-DE prices and forecasts, 2012–2017.
 - **Test:** 84 days across 2017, each forecast using only what was known the day before.
-- **Result:** TabPFN-4 has the lowest error of the three models. It is level with Chronos-3, a dedicated time series model, and clearly ahead of Kumo Tabular.
+- **Result:** TabPFN-4 has the lowest error: level with Chronos-3, a dedicated time series model, and clearly ahead of Kumo Tabular.
 
 ## Setup
 
@@ -49,7 +49,7 @@ TabPFN-TS runs on the Prior Labs API, so the notebook needs an API key. To run i
 2. In Colab, click the key icon in the left sidebar, add a secret named `TABPFN_TOKEN` with your key, and switch on notebook access. Outside Colab, set the `TABPFN_TOKEN` environment variable. If neither is set, the notebook asks for the key; the input is hidden.
 3. Run all cells. The install step may print a pip warning about `requests`; it can be ignored.
 
-The TabPFN-4 forecast needs no local compute. Only the two models of the last section run on your machine, and they need a GPU; in Colab, this notebook asks for one. On a T4 GPU the whole notebook takes about six minutes.
+The TabPFN-4 forecast needs no local compute. The two other models run on your machine and need a GPU; in Colab, this notebook asks for one. The whole notebook takes about six minutes on a T4.
 
 ```python
 %pip install -q "tabpfn-time-series==1.4.0" "chronos-forecasting==3.0.0" "structured-data-models==0.3.0" "tabpfn-client==0.11.6" "pandas==2.3.3" "numpy==2.5.4" "matplotlib==3.11.2" torch
@@ -88,7 +88,7 @@ os.environ["TABPFN_TOKEN"] = token.strip()  # the pipeline's worker processes re
 
 ## Data
 
-Hourly EPEX-DE day-ahead prices (EUR/MWh) for 2012–2017, with the day-ahead Amprion load forecast and the wind+solar forecast. The file is the [open-access benchmark dataset](https://zenodo.org/records/4624805) of Lago et al. (2021), published with their [epftoolbox](https://github.com/jeslago/epftoolbox). The test set is 12 weeks of 2017, one every four weeks from 16 January, so every season is in it, including the windy week of 23–29 October.
+Hourly EPEX-DE day-ahead prices (EUR/MWh) for 2012–2017, with the day-ahead Amprion load forecast and the wind+solar forecast: the [open-access benchmark dataset](https://zenodo.org/records/4624805) of Lago et al. (2021), published with their [epftoolbox](https://github.com/jeslago/epftoolbox). The test set is 12 weeks of 2017, one every four weeks from 16 January, so every season is in it, including the windy week of 23–29 October.
 
 ```python
 data = pd.read_csv("https://zenodo.org/records/4624805/files/DE.csv?download=1", index_col=0, parse_dates=True)
@@ -117,7 +117,7 @@ plt.show()
 
 ### How the backtest works
 
-We replay 84 trading days. For each delivery day, a model sees only what a trader knows at the auction the day before: the last 8,192 hourly prices (about 11 months) and the two forecasts for the delivery day. Nothing is trained: each forecast reads the history directly.
+We replay 84 trading days. For each delivery day, a model sees only what a trader knows at the auction the day before: the last 8,192 hourly prices (about 11 months) and the two forecasts for the delivery day. Nothing is trained.
 
 ![How the backtest works: for each delivery day, the models see prices up to 23:00 the day before and the load and wind+solar forecasts for the delivery day](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/forecast_day_ahead_power_prices/backtest.png)
 
@@ -147,9 +147,9 @@ def forecast_test_weeks(forecast):
 
 ## Forecast
 
-TabPFN-TS returns nine quantiles (10% to 90%) for each of the 24 delivery hours; the median is the point forecast. It uses TabPFN-3.5 by default; `model_path` selects TabPFN-4.
+TabPFN-TS returns nine quantiles (10% to 90%) for each delivery hour; the median is the point forecast. `model_path` selects TabPFN-4; the default is TabPFN-3.5.
 
-One API fit per delivery day, 84 in total, sent a week at a time. This takes a few minutes, depending on API load; the API allows 60 fits per minute, so the function waits and retries when it hits the limit.
+One API fit per delivery day, 84 in total, sent a week at a time. This takes a few minutes. The API allows 60 fits per minute, so the function waits and retries at the limit.
 
 ```python
 tabpfn_ts = TabPFNTSPipeline(
@@ -189,7 +189,7 @@ tabpfn_q = forecast_test_weeks(forecast_tabpfn)
 
 ## Accuracy
 
-Baseline: the naive rule of Lago et al. (2021), the same hour one week earlier for Monday, Saturday and Sunday, and one day earlier otherwise. rMAE = MAE / naive MAE. 80% coverage is the share of hours with the actual price between the 10% and 90% quantiles; 80% is ideal.
+Baseline: the naive rule of Lago et al. (2021), which takes the same hour one week earlier for Monday, Saturday and Sunday, and one day earlier otherwise. rMAE = MAE / naive MAE. 80% coverage is the share of hours with the actual price between the 10% and 90% quantiles; 80% is ideal.
 
 ```python
 lag = np.where(actual.index.dayofweek.isin([0, 5, 6]), 168, 24)  # weekly lag for Mon, Sat, Sun; daily lag otherwise
@@ -216,7 +216,7 @@ TabPFN-4  3.247  0.36            83.085
 Naive     9.027  1.00               NaN
 ```
 
-The bands come from the same fit as the point forecast: TabPFN predicts a full distribution for every hour, so any quantile is available at no extra cost (see the [predictive distribution cookbook](https://docs.priorlabs.ai/cookbook/predictive_distribution)). Below: the week of 23–29 October, when strong wind pushed prices below zero, with the 10–90% and 30–70% quantile bands.
+The bands come from the same fit as the point forecast: TabPFN predicts a full distribution for every hour (see the [predictive distribution cookbook](https://docs.priorlabs.ai/cookbook/predictive_distribution)). Below: the week of 23–29 October, when strong wind pushed prices below zero.
 
 ```python
 week = slice("2017-10-23", "2017-10-29 23:00")
@@ -233,20 +233,18 @@ plt.show()
 
 ![Accuracy](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/forecast_day_ahead_power_prices/plot-02.png)
 
-On the calm days the bands are narrow. On Sunday 29 October the price stays near −80 EUR/MWh until mid-afternoon: the median follows the drop and stays close to that level, and the bands become several times wider. A wide band tells a trader that the point forecast is less certain in those hours.
+The bands are narrow on the calm days. On Sunday 29 October the price stays near −80 EUR/MWh until mid-afternoon. The median follows it, and the bands become several times wider: the forecast is less certain in those hours.
 
 ## How it compares with other models
 
-Other foundation models can make this forecast too. We run two of them on the same 84 days, with the same 8,192 hours of history and the same two day-ahead forecasts:
+We run two other foundation models on the same 84 days, with the same history and the same two forecasts. Both run on your machine.
 
 - [**Chronos-3**](https://huggingface.co/amazon/chronos-3-large) is Amazon's time series foundation model. It reads the raw series, as TabPFN-TS does.
-- [**Kumo Tabular**](https://huggingface.co/nvidia/Kumo-Tabular) is NVIDIA's tabular foundation model. It reads a table, so we build the features for it by hand.
-
-Both download their weights from Hugging Face and run on your machine.
+- [**Kumo Tabular**](https://huggingface.co/nvidia/Kumo-Tabular) is NVIDIA's tabular foundation model. It reads a table, so we build its features by hand.
 
 ### Chronos-3
 
-We use the largest model, `chronos-3-large`. `cross_learning` is off, so that each delivery day is forecast from its own history only.
+The largest model, `chronos-3-large`. `cross_learning=False` keeps each delivery day's forecast to its own history.
 
 ```python
 device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -279,43 +277,29 @@ chronos_q = forecast_test_weeks(forecast_chronos)
 
 ### Kumo Tabular
 
-Kumo Tabular predicts one table row from other rows, so each hour needs its features in one row. The table below has, for every hour, the calendar, the two forecasts with their daily statistics, and the prices that are known at the auction: the same hour one, two, three and seven days earlier, the daily statistics of those days, and the statistics of the last seven days.
-
-The model reads the 8,192 rows before a test week as context and predicts the week's 168 rows. Within the week, the price features still move forward a day at a time. `num_estimators=4` keeps the run time down.
+The table has one row per hour: the calendar, the two forecasts, and what is known at the auction (lagged prices and forecasts, yesterday's daily statistics, and the delivery day's forecast statistics). The model reads the 8,192 rows before a test week and predicts the week's 168 rows. `num_estimators=4` keeps the run short. We also tried a shorter and a longer feature table; this one gave Kumo Tabular its lowest error on these days.
 
 ```python
 def feature_table():
-    """One row per hour: calendar, the two forecasts, and prices known at the auction."""
-    day = data.index.normalize()
-    stats = ["mean", "std", "min", "max"]
-
-    def daily(column, days_ago):  # statistics of a whole day, repeated for each of its hours
-        return data[column].groupby(day).agg(stats).shift(days_ago).reindex(day).set_axis(data.index)
-
-    new = {"hour": data.index.hour, "weekday": data.index.dayofweek, "month": data.index.month,
-           "day_of_year": data.index.dayofyear, "time_index": np.arange(len(data))}
-    for days in (1, 2, 3, 7):
-        new[f"price_{days}d_ago"] = data["price"].shift(24 * days)
-        new |= {f"price_{days}d_ago_{s}": v for s, v in daily("price", days).items()}
-    last_week = data["price"].rolling(168).agg(stats).shift(1).reindex(day).set_axis(data.index)  # up to 23:00 yesterday
-    new |= {f"price_last_week_{s}": v for s, v in last_week.items()}
-    for column in COVARIATES:
-        for days in (1, 7):
-            new[f"{column}_{days}d_ago"] = data[column].shift(24 * days)
-        for days in (0, 1):  # the whole delivery day's forecast is known at the auction
-            new |= {f"{column}_day_{days}d_ago_{s}": v for s, v in daily(column, days).items()}
-    return data.assign(**new).dropna().astype("float32")
+    """One row per hour: calendar, the two forecasts, and what is known at the auction."""
+    index, day = data.index, data.index.normalize()
+    daily = data.groupby(day).agg(["mean", "std", "min", "max"])
+    daily.columns = ["_".join(column) for column in daily.columns]
+    today = daily.filter(like="forecast").add_suffix("_today")  # the delivery day's forecasts are known in full
+    yesterday = daily.shift(1).add_suffix("_yesterday")
+    lags = {f"{column}_{days}d_ago": data[column].shift(24 * days) for column in data for days in (1, 2, 7)}
+    calendar = {"hour": index.hour, "weekday": index.dayofweek, "day_of_year": index.dayofyear, "time_index": range(len(index))}
+    table = data.assign(**calendar, **lags).join(today.join(yesterday).reindex(day).set_axis(index))
+    return table.dropna().astype("float32")
 
 
 table = feature_table()
 FEATURES = table.columns.drop("price")
 kumo = sdm.models.KumoTabular(task="regression", size="large", device=device)
-print(f"{len(FEATURES)} features")
 
 
 def to_tensor(frame):
-    numerical = {column: "numerical" for column in frame.columns}
-    return sdm.TableTensor.from_pandas(df=frame.reset_index(drop=True), stypes=numerical, device=device)
+    return sdm.TableTensor.from_pandas(df=frame.reset_index(drop=True), stypes=dict.fromkeys(frame, "numerical"), device=device)
 
 
 def forecast_kumo(days):
@@ -324,27 +308,22 @@ def forecast_kumo(days):
     query = table.loc[days[0] : days[-1] + 23 * HOUR]
     torch.manual_seed(0)
     with torch.inference_mode(), torch.autocast(device, dtype=torch.float16, enabled=device == "cuda"):
-        pred = kumo(
-            x_context=to_tensor(context[FEATURES]), y_context=to_tensor(context[["price"]]),
-            x_query=to_tensor(query[FEATURES]), num_estimators=4,
-        )
-    # the model returns 999 quantiles, named q001 to q999
-    pred = pd.DataFrame(pred.numerical.float().cpu().numpy().reshape(len(query), -1), index=query.index,
-                        columns=[str(name) for name in pred.columns[sdm.Stype.numerical]])
-    return pred[[f"q{round(1000 * q):03d}" for q in QUANTILES]].set_axis(QUANTILES, axis=1)
+        pred = kumo(x_context=to_tensor(context[FEATURES]), y_context=to_tensor(context[["price"]]),
+                    x_query=to_tensor(query[FEATURES]), num_estimators=4)
+    quantiles = pred.numerical.float().cpu().numpy().reshape(len(query), -1)  # 999 quantiles, 0.1% to 99.9%
+    return pd.DataFrame(quantiles[:, [round(1000 * q) - 1 for q in QUANTILES]], index=query.index, columns=QUANTILES)
 
 
 kumo_q = forecast_test_weeks(forecast_kumo)
 ```
 
 ```console
-51 features
 1/12 2/12 3/12 4/12 5/12 6/12 7/12 8/12 9/12 10/12 11/12 12/12
 ```
 
 ### Results
 
-The table gives the same metrics as above for all three models. The chart splits the MAE by regime: all hours, weekday peak hours (8:00 to 20:00), and the 10% of test hours with the highest wind+solar forecast.
+The same metrics for all three models, then the MAE by regime: all hours, weekday peak hours (8:00 to 20:00), and the 10% of test hours with the highest wind+solar forecast.
 
 ```python
 FORECASTS = {"TabPFN-4": tabpfn_q, "Chronos-3": chronos_q, "Kumo Tabular": kumo_q}
@@ -355,7 +334,7 @@ score(FORECASTS)
                 MAE   rMAE  80% coverage (%)
 TabPFN-4      3.247  0.360            83.085
 Chronos-3     3.312  0.367            79.563
-Kumo Tabular  4.036  0.447            82.887
+Kumo Tabular  3.897  0.432            83.879
 Naive         9.027  1.000               NaN
 ```
 
@@ -387,15 +366,13 @@ Test weeks with the lowest MAE: {'TabPFN-4': 7, 'Chronos-3': 5}
 
 ![Results](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/forecast_day_ahead_power_prices/plot-03.png)
 
-TabPFN-4 has the lowest MAE of the three models.
-
-- **Level with Chronos-3.** The gap to Chronos-3 is small, and each of the two has the lower MAE in about half of the test weeks, so read them as level. Chronos-3 is built and trained for forecasting; TabPFN-4 is a tabular model that reads the series as a table. The two differ by regime: Chronos-3 is better in weekday peak hours, and TabPFN-4 is better when wind and solar output is high.
-- **Ahead of Kumo Tabular.** Kumo Tabular has the highest error overall and in weekday peak hours, although it reads a hand-built table of 51 features. In the high wind+solar hours it is between the other two.
-- **Bands.** The 10–90% bands of all three models hold the actual price in close to the ideal 80% of hours.
+- **Level with Chronos-3.** TabPFN-4 has the lowest MAE, but the gap is small, and each of the two models has the lower MAE in about half of the test weeks. Chronos-3 is better in weekday peak hours; TabPFN-4 is better when wind and solar output is high.
+- **Ahead of Kumo Tabular.** Kumo Tabular has the highest error overall and in weekday peak hours, although it reads a hand-built feature table. In the high wind+solar hours it is between the other two.
+- **Bands.** All three 10–90% bands cover close to the ideal 80% of hours.
 
 ## Takeaways
 
-- **A tabular model that forecasts.** TabPFN-4 is not a dedicated time series model. With TabPFN-TS it is level with Chronos-3 on these weeks and ahead of Kumo Tabular.
-- **No feature engineering, no training, no GPU.** One API fit per day on the raw prices and the two published forecasts gives the full quantile forecast. The other two models ran on a local GPU, and Kumo Tabular needed a feature table built by hand.
-- **Backtest before you trade.** All three models saw the same history and inputs, but 12 weeks are a small sample, and the dataset is public, so a pretrained model may have seen it. Check the result over at least a year on your own market.
-- **Adapt it.** Replace the data file and the columns in `COVARIATES` with any drivers known a day ahead. All three models accept a longer history, up to 32,768 hours: raise `CONTEXT_HOURS` to try it. To see why the model forecasts what it does, see the [time series interpretability](https://docs.priorlabs.ai/cookbook/time_series_interpretability) cookbook.
+- **A tabular model that forecasts.** TabPFN-4 is not a dedicated time series model. With TabPFN-TS it is level with Chronos-3 and ahead of Kumo Tabular on these weeks.
+- **No feature engineering, no training, no GPU.** One API fit per day on the raw prices and the two forecasts gives the full quantile forecast.
+- **Backtest before you trade.** 12 weeks are a small sample, and the dataset is public, so a pretrained model may have seen it. Check at least a year of your own market.
+- **Adapt it.** Replace the data file and the columns in `COVARIATES` with any drivers known a day ahead. Raise `CONTEXT_HOURS` (up to 32,768) for a longer history. To see why the model forecasts what it does, see the [time series interpretability](https://docs.priorlabs.ai/cookbook/time_series_interpretability) cookbook.
