@@ -115,16 +115,50 @@ plt.show()
 
 ![Data](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/forecast_day_ahead_power_prices/plot-01.png)
 
-### How the backtest works
+## Forecast one day
 
-We replay 84 trading days. For each delivery day, a model sees only what a trader knows at the auction the day before: the last 8,192 hourly prices (about 11 months) and the two forecasts for the delivery day. Nothing is trained.
-
-![How the backtest works: for each delivery day, the models see prices up to 23:00 the day before and the load and wind+solar forecasts for the delivery day](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/forecast_day_ahead_power_prices/backtest.png)
-
-No features are built by hand; TabPFN-TS creates its own (see the [tabpfn-time-series](https://github.com/PriorLabs/tabpfn-time-series) repo).
+TabPFN-TS needs the history and the values known for the delivery day. `model_path` selects TabPFN-4; the default is TabPFN-3.5. No features are built by hand: TabPFN-TS creates its own (see the [tabpfn-time-series](https://github.com/PriorLabs/tabpfn-time-series) repo).
 
 ```python
 CONTEXT_HOURS = 8192
+tabpfn_ts = TabPFNTSPipeline(
+    tabpfn_mode=TabPFNMode.CLIENT, max_context_length=CONTEXT_HOURS, tabpfn_model_config={"model_path": "v4_default"}
+)
+
+day = pd.Timestamp("2017-01-16")  # the delivery day
+history = data.loc[: day - HOUR].tail(CONTEXT_HOURS)  # prices and both forecasts up to 23:00 the day before
+known = data.loc[day : day + 23 * HOUR, COVARIATES]  # the two forecasts for the delivery day
+
+
+def to_tsdf(frame):
+    return TimeSeriesDataFrame.from_data_frame(frame.reset_index())
+
+
+forecast = tabpfn_ts.predict(
+    to_tsdf(history.rename(columns={"price": "target"}).assign(item_id="DE")),
+    to_tsdf(known.assign(item_id="DE")),
+    quantiles=[0.1, 0.5, 0.9],
+)
+pd.DataFrame(forecast)[[0.1, 0.5, 0.9]].droplevel("item_id").assign(actual=actual).round(1).head()
+```
+
+```console
+                      0.1   0.5   0.9  actual
+timestamp
+2017-01-16 00:00:00  35.4  38.5  41.8    45.1
+2017-01-16 01:00:00  34.6  37.9  41.2    43.2
+2017-01-16 02:00:00  34.1  37.5  40.9    39.1
+2017-01-16 03:00:00  33.9  37.4  40.8    37.6
+2017-01-16 04:00:00  34.3  38.0  41.7    38.2
+```
+
+## Backtest
+
+We repeat this for each of the 84 test days. For each delivery day, the model sees only what a trader knows at the auction the day before: the last 8,192 hourly prices (about 11 months) and the two forecasts for the delivery day. Nothing is trained.
+
+The API gets one fit per delivery day, sent a week at a time; this takes a few minutes. It allows 60 fits per minute, so the function waits and retries at the limit. The median of the nine quantiles (10% to 90%) is the point forecast.
+
+```python
 QUANTILES = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 
 
@@ -143,22 +177,6 @@ def forecast_test_weeks(forecast):
         weeks.append(forecast(pd.date_range(week, periods=7)))
         print(f"{number}/{len(TEST_WEEKS)}", end=" ", flush=True)
     return pd.concat(weeks)
-```
-
-## Forecast
-
-TabPFN-TS returns nine quantiles (10% to 90%) for each delivery hour; the median is the point forecast. `model_path` selects TabPFN-4; the default is TabPFN-3.5.
-
-One API fit per delivery day, 84 in total, sent a week at a time. This takes a few minutes. The API allows 60 fits per minute, so the function waits and retries at the limit.
-
-```python
-tabpfn_ts = TabPFNTSPipeline(
-    tabpfn_mode=TabPFNMode.CLIENT, max_context_length=CONTEXT_HOURS, tabpfn_model_config={"model_path": "v4_default"}
-)
-
-
-def to_tsdf(frames):
-    return TimeSeriesDataFrame.from_data_frame(pd.concat(frames).reset_index())
 
 
 def forecast_tabpfn(days):
@@ -171,7 +189,7 @@ def forecast_tabpfn(days):
         future.append(covariates.assign(item_id=item))
     for attempt in range(6):  # one API call for all days; repeated only when rate-limited
         try:
-            pred = tabpfn_ts.predict(to_tsdf(context), to_tsdf(future), quantiles=QUANTILES)
+            pred = tabpfn_ts.predict(to_tsdf(pd.concat(context)), to_tsdf(pd.concat(future)), quantiles=QUANTILES)
             break
         except RuntimeError as err:
             if "429" not in str(err) or attempt == 5:  # 429: rate limit
@@ -375,4 +393,4 @@ Test weeks with the lowest MAE: {'TabPFN-4': 7, 'Chronos-3': 5}
 - **A tabular model that forecasts.** TabPFN-4 is not a dedicated time series model. With TabPFN-TS it is level with Chronos-3 and ahead of Kumo Tabular on these weeks.
 - **No feature engineering, no training, no GPU.** One API fit per day on the raw prices and the two forecasts gives the full quantile forecast.
 - **Backtest before you trade.** 12 weeks are a small sample, and the dataset is public, so a pretrained model may have seen it. Check at least a year of your own market.
-- **Adapt it.** Replace the data file and the columns in `COVARIATES` with any drivers known a day ahead. Raise `CONTEXT_HOURS` (up to 32,768) for a longer history. To see why the model forecasts what it does, see the [time series interpretability](https://docs.priorlabs.ai/cookbook/time_series_interpretability) cookbook.
+- **Adapt it.** Replace the data file and the columns in `COVARIATES` with any drivers known a day ahead. Edit `TEST_WEEKS` for a longer test, and raise `CONTEXT_HOURS` (up to 32,768) for a longer history. To see why the model forecasts what it does, see the [time series interpretability](https://docs.priorlabs.ai/cookbook/time_series_interpretability) cookbook.
