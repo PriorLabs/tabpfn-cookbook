@@ -110,10 +110,11 @@ Three public motor insurance portfolios. Each row is one policy, with its rating
 The notebook loads one [prepared file per portfolio](https://github.com/PriorLabs/tabpfn-cookbook/tree/main/datasets/insurance_claim_modeling) from this repository; [`prepare_insurance_data.py`](https://github.com/PriorLabs/tabpfn-cookbook/blob/main/scripts/prepare_insurance_data.py) rebuilds them from the sources. The claim costs are as recorded, with no cap on large losses. The Belgian file leaves out `sex`, which insurers in the EU may not use for pricing.
 
 ```python
+REPO = "https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main"
 DATA = Path("../datasets/insurance_claim_modeling")  # in a checkout of the repository
 if not DATA.exists():  # for example on Colab
-    DATA = "https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/datasets/insurance_claim_modeling"
-TARGETS = ["years", "claims", "cost"]      # exposure in years of cover, number of claims, claim cost
+    DATA = f"{REPO}/datasets/insurance_claim_modeling"
+TARGETS = ["years", "claims", "cost"]      # exposure in years, number of claims, claim cost
 KEYS = ["insured_id", "year", "postcode"]  # used to split the rows, not to price them
 Portfolio = namedtuple("Portfolio", ["X", *TARGETS, "keys"])
 
@@ -121,13 +122,21 @@ Portfolio = namedtuple("Portfolio", ["X", *TARGETS, "keys"])
 def load(name):
     table = pd.read_csv(f"{DATA}/{name.lower()}.csv.gz")
     X = table.drop(columns=TARGETS + KEYS, errors="ignore")  # the rating factors
-    return Portfolio(X, *(table[column].to_numpy(float) for column in TARGETS), table.filter(KEYS))
+    targets = (table[column].to_numpy(float) for column in TARGETS)
+    return Portfolio(X, *targets, table.filter(KEYS))
 
 
 portfolios = {name: load(name) for name in ["Spain", "France", "Belgium"]}
-pd.DataFrame({name: {"Policies": f"{len(p.X):,}", "Rating factors": p.X.shape[1], "Without claim cost": f"{np.mean(p.cost == 0):.0%}",
-                     "Cost per year of cover": f"{p.cost.sum() / p.years.sum():.0f}", "Largest claim cost": f"{p.cost.max():,.0f}"}
-              for name, p in portfolios.items()}).T
+pd.DataFrame({
+    name: {
+        "Policies": f"{len(p.X):,}",
+        "Rating factors": p.X.shape[1],
+        "Without claim cost": f"{np.mean(p.cost == 0):.0%}",
+        "Cost per year of cover": f"{p.cost.sum() / p.years.sum():.0f}",
+        "Largest claim cost": f"{p.cost.max():,.0f}",
+    }
+    for name, p in portfolios.items()
+}).T
 ```
 
 ```console
@@ -147,7 +156,9 @@ A model that looks good on one split can look worse on another, so each portfoli
 | **Policyholder** | Spain | 25% of the policyholders, with all their years. |
 | **Grouped** | France | 25% of the policies. The data has no policy id, but 38% of its rows share all nine rating factors with another row; such rows stay on the same side. |
 | **Region** | France, Belgium | 25% of the regions (France) or postcodes (Belgium): places the models have not seen. |
-| **Random** | all three | 25% of the rows. In the French data identical rows then land on both sides, which flatters every model. |
+| **Random** | all three | 25% of the rows, with no grouping. A Spanish policyholder's years and identical French rows can then land on both sides, which flatters every model. |
+
+A group only decides on which side its rows go. The claim cost differs from row to row inside a group, so every model is fitted and scored on single policy rows.
 
 In every test, 20% of the remaining rows are **validation rows**. Only the GLMs use them, to pick their regularisation strength.
 
@@ -156,10 +167,12 @@ def split(groups, test=None):
     """Train, validation and test rows. All rows of a group are on the same side."""
     groups, rows = np.asarray(groups), np.arange(len(groups))
     if test is None:  # 25% of the groups
-        test = next(GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=0).split(rows, groups=groups))[1]
+        holdout = GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=0)
+        test = next(holdout.split(rows, groups=groups))[1]
     test = rows[np.asarray(test)]
     rest = np.setdiff1d(rows, test)
-    fit, val = next(GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=0).split(rest, groups=groups[rest]))
+    validation = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=0)
+    fit, val = next(validation.split(rest, groups=groups[rest]))
     return rest[fit], rest[val], test
 
 
@@ -168,19 +181,27 @@ def cost_per_year(p, rows):
 
 
 spain, france, belgium = portfolios.values()
+same_factors = france.X.groupby(list(france.X), sort=False).ngroup()  # identical rating factors
 tests = {
     ("Spain", "Time"): split(spain.keys["insured_id"], test=spain.keys["year"] == 2024),
     ("Spain", "Policyholder"): split(spain.keys["insured_id"]),
-    ("Spain", "Random"): split(spain.X.index),
-    ("France", "Grouped"): split(france.X.groupby(list(france.X), sort=False).ngroup()),  # rows with identical rating factors
+    ("Spain", "Random"): split(spain.X.index),  # each row is its own group
+    ("France", "Grouped"): split(same_factors),
     ("France", "Region"): split(france.X["Region"]),
     ("France", "Random"): split(france.X.index),
     ("Belgium", "Region"): split(belgium.keys["postcode"]),
     ("Belgium", "Random"): split(belgium.X.index),
 }
-pd.DataFrame({(name, how): {"Train": f"{len(train):,}", "Validation": f"{len(val):,}", "Test": f"{len(held_out):,}",
-                            "Cost per year, train": cost_per_year(portfolios[name], train), "Cost per year, test": cost_per_year(portfolios[name], held_out)}
-              for (name, how), (train, val, held_out) in tests.items()}).T
+pd.DataFrame({
+    (name, how): {
+        "Train": f"{len(train):,}",
+        "Validation": f"{len(val):,}",
+        "Test": f"{len(held_out):,}",
+        "Cost per year, train": cost_per_year(portfolios[name], train),
+        "Cost per year, test": cost_per_year(portfolios[name], held_out),
+    }
+    for (name, how), (train, val, held_out) in tests.items()
+}).T
 ```
 
 ```console
@@ -241,28 +262,46 @@ PENALTIES = [1e-4, 1e-3, 1e-2, 1e-1, 1, 10, 100]
 
 def design_matrix(X, train):
     numeric = X.select_dtypes("number").columns
-    bins = make_pipeline(SimpleImputer(strategy="median"), KBinsDiscretizer(n_bins=10, encode="onehot", strategy="quantile", subsample=None))
-    design = make_column_transformer((bins, numeric), (OneHotEncoder(handle_unknown="ignore", min_frequency=20), X.columns.difference(numeric)))
+    bins = make_pipeline(
+        SimpleImputer(strategy="median"),
+        KBinsDiscretizer(n_bins=10, encode="onehot", strategy="quantile", subsample=None),
+    )
+    one_hot = OneHotEncoder(handle_unknown="ignore", min_frequency=20)
+    design = make_column_transformer((bins, numeric), (one_hot, X.columns.difference(numeric)))
     return design.fit(X.iloc[train]).transform(X)
 
 
 def tuned(glm, Z, target, weight, train, val, loss):
-    """One GLM per penalty, fitted on the training rows; returns the one with the lowest loss on the validation rows."""
-    fits = [glm(alpha=alpha, max_iter=1000).fit(Z[train], target[train], sample_weight=weight[train]) for alpha in PENALTIES]
-    return min(fits, key=lambda model: loss(target[val], model.predict(Z[val]), sample_weight=weight[val]))
+    """One GLM per penalty, fitted on the training rows; the best one on the validation rows."""
+    fits = [
+        glm(alpha=alpha, max_iter=1000).fit(Z[train], target[train], sample_weight=weight[train])
+        for alpha in PENALTIES
+    ]
+
+    def validation_loss(model):
+        return loss(target[val], model.predict(Z[val]), sample_weight=weight[val])
+
+    return min(fits, key=validation_loss)
 
 
 def glm_one_stage(p, train, val):
     Z = design_matrix(p.X, train)
     tweedie = partial(TweedieRegressor, power=1.5, link="log")
-    return tuned(tweedie, Z, p.cost / p.years, p.years, train, val, partial(mean_tweedie_deviance, power=1.5)).predict(Z)
+    loss = partial(mean_tweedie_deviance, power=1.5)
+    return tuned(tweedie, Z, p.cost / p.years, p.years, train, val, loss).predict(Z)
 
 
 def glm_two_stage(p, train, val):
     Z = design_matrix(p.X, train)
     had_claim = p.claims > 0
-    frequency = tuned(PoissonRegressor, Z, p.claims / p.years, p.years, train, val, mean_poisson_deviance)
-    severity = tuned(GammaRegressor, Z, p.cost / np.maximum(p.claims, 1), p.claims, train[had_claim[train]], val[had_claim[val]], mean_gamma_deviance)
+    train_claims, val_claims = train[had_claim[train]], val[had_claim[val]]
+    frequency = tuned(
+        PoissonRegressor, Z, p.claims / p.years, p.years, train, val, mean_poisson_deviance
+    )
+    severity = tuned(
+        GammaRegressor, Z, p.cost / np.maximum(p.claims, 1), p.claims,
+        train_claims, val_claims, mean_gamma_deviance,
+    )
     return frequency.predict(Z) * severity.predict(Z)
 ```
 
@@ -277,7 +316,9 @@ Each test fits the four models on the training rows and prices the test rows. Th
 ```python
 def gini(cost, years, premium):
     order = np.argsort(premium, kind="stable")
-    return 1 - 2 * auc(np.r_[0, np.cumsum(years[order])] / years.sum(), np.r_[0, np.cumsum(cost[order])] / cost.sum())
+    exposure_share = np.r_[0, np.cumsum(years[order])] / years.sum()
+    cost_share = np.r_[0, np.cumsum(cost[order])] / cost.sum()
+    return 1 - 2 * auc(exposure_share, cost_share)
 
 
 def price_level(cost, years, premium):
@@ -285,7 +326,8 @@ def price_level(cost, years, premium):
 
 
 def deviance(cost, years, premium):
-    return mean_tweedie_deviance(cost / years, np.clip(premium, 1e-6, None), sample_weight=years, power=1.5)
+    premium = np.clip(premium, 1e-6, None)
+    return mean_tweedie_deviance(cost / years, premium, sample_weight=years, power=1.5)
 ```
 
 ```python
@@ -301,21 +343,29 @@ for (name, how), (train, val, test) in tests.items():
         "TabPFN-4, two-stage": tabpfn_two_stage(X, years, claims, cost)(p.X.iloc[test]),
     }
     actual = p.cost[test], p.years[test]
-    scores += [{"Test": f"{name}, {how}", "Model": model, "Gini": gini(*actual, premium), "Price level": price_level(*actual, premium),
-                "Tweedie deviance": deviance(*actual, premium)} for model, premium in premiums[name, how].items()]
+    scores += [
+        {
+            "Test": f"{name}, {how}",
+            "Model": model,
+            "Gini": gini(*actual, premium),
+            "Price level": price_level(*actual, premium),
+            "Tweedie deviance": deviance(*actual, premium),
+        }
+        for model, premium in premiums[name, how].items()
+    ]
     print(f"{name}, {how}: {time.perf_counter() - start:.0f} s")
 scores = pd.DataFrame(scores).set_index(["Test", "Model"])
 ```
 
 ```console
-Spain, Time: 62 s
+Spain, Time: 54 s
 Spain, Policyholder: 55 s
-Spain, Random: 57 s
+Spain, Random: 54 s
 France, Grouped: 75 s
-France, Region: 72 s
-France, Random: 75 s
-Belgium, Region: 23 s
-Belgium, Random: 22 s
+France, Region: 77 s
+France, Random: 80 s
+Belgium, Region: 22 s
+Belgium, Random: 21 s
 ```
 
 ## Results
@@ -334,24 +384,37 @@ fig, (left, right) = plt.subplots(1, 2, figsize=(14, 4.5), gridspec_kw={"width_r
 rows = np.arange(len(ranking))[::-1]
 left.hlines(rows, ranking.min(axis=1), ranking.max(axis=1), color="#cccccc", linewidth=2, zorder=1)
 for model in MODELS:
-    left.scatter(ranking[model], rows, s=70, color=COLORS[model], edgecolor="white", label=model, zorder=2)
-left.set(title="Ranking: Gini on the test set (higher is better)", yticks=rows, yticklabels=ranking.index)
+    left.scatter(
+        ranking[model], rows, s=70, color=COLORS[model], edgecolor="white", label=model, zorder=2
+    )
+left.set(
+    title="Ranking: Gini on the test set (higher is better)", yticks=rows, yticklabels=ranking.index
+)
 left.grid(False, axis="y")
 right.barh(MODELS[::-1], distance[::-1], color=[COLORS[model] for model in MODELS[::-1]])
 for position, value in enumerate(distance[::-1]):
     right.text(value + 0.3, position, f"{value:.0f}%", va="center")
-right.set(title="Calibration: average distance of the price level from 1.0", xlabel="% (lower is better)", xlim=(0, 1.25 * distance.max()))
+right.set(
+    title="Calibration: average distance of the price level from 1.0",
+    xlabel="% (lower is better)",
+    xlim=(0, 1.25 * distance.max()),
+)
 right.grid(False, axis="y")
 fig.tight_layout(rect=(0, 0.07, 1, 1))
 fig.legend(*left.get_legend_handles_labels(), frameon=False, ncol=4, loc="lower center")
 plt.show()
 
 first = ranking.idxmax(axis=1)
-print(f"Highest Gini: a TabPFN-4 recipe in {first.str.startswith('TabPFN').sum()} of {len(first)} tests")
+wins = first.str.startswith("TabPFN").sum()
+print(f"Highest Gini: a TabPFN-4 recipe in {wins} of {len(first)} tests")
 for glm in MODELS[:2]:
     lead = ranking["TabPFN-4, two-stage"] - ranking[glm]
-    print(f"TabPFN-4, two-stage minus {glm}: ahead in {(lead > 0).sum()} of {len(lead)} tests, by {lead.min():+.3f} to {lead.max():+.3f} Gini")
-print("Average distance of the price level from 1.0: " + ", ".join(f"{model} {value:.0f}%" for model, value in distance.items()))
+    print(
+        f"TabPFN-4, two-stage minus {glm}: ahead in {(lead > 0).sum()} of {len(lead)} tests, "
+        f"by {lead.min():+.3f} to {lead.max():+.3f} Gini"
+    )
+distances = ", ".join(f"{model} {value:.0f}%" for model, value in distance.items())
+print(f"Average distance of the price level from 1.0: {distances}")
 ```
 
 ```console
@@ -422,22 +485,36 @@ p, (_, _, test) = portfolios["Spain"], tests["Spain", "Time"]
 new, current = "TabPFN-4, two-stage", "GLM, two-stage"
 premium, cost, years = premiums["Spain", "Time"], p.cost[test], p.years[test]
 groups = np.array_split(np.argsort(premium[new] / premium[current], kind="stable"), 10)
-lines = {"Actual": cost, new: premium[new] * years, current: premium[current] * years}
-lines = {name: np.array([values[group].sum() / years[group].sum() for group in groups]) for name, values in lines.items()}
+totals = {"Actual": cost, new: premium[new] * years, current: premium[current] * years}
+
+
+def per_year(values):
+    return np.array([values[group].sum() / years[group].sum() for group in groups])
+
+
+lines = {name: per_year(values) for name, values in totals.items()}
 
 fig, ax = plt.subplots(figsize=(9, 4.5))
 for name, values in lines.items():
     ax.plot(range(1, 11), values, marker="o", color=COLORS[name], label=name)
-ax.set(title="Spain, 2024 policies: where the two models disagree", ylabel="EUR per year of cover", xticks=range(1, 11),
-       xlabel="Ten equal groups of policies, sorted by TabPFN-4 premium / GLM premium")
+ax.set(
+    title="Spain, 2024 policies: where the two models disagree",
+    xlabel="Ten equal groups of policies, sorted by TabPFN-4 premium / GLM premium",
+    ylabel="EUR per year of cover",
+    xticks=range(1, 11),
+)
 ax.set_xticklabels(["1\nTabPFN-4\nasks less", *range(2, 10), "10\nTabPFN-4\nasks more"])
 ax.legend(loc="upper center")
 plt.show()
 
 for group in (0, 9):
-    print(f"Group {group + 1}: " + ", ".join(f"{name} EUR {values[group]:.0f}" for name, values in lines.items()))
-print("Mean gap to the actual cost over the ten groups: "
-      + ", ".join(f"{name} EUR {np.abs(values - lines['Actual']).mean():.0f}" for name, values in lines.items() if name != "Actual"))
+    row = ", ".join(f"{name} EUR {values[group]:.0f}" for name, values in lines.items())
+    print(f"Group {group + 1}: {row}")
+gaps = ", ".join(
+    f"{name} EUR {np.abs(values - lines['Actual']).mean():.0f}"
+    for name, values in lines.items() if name != "Actual"
+)
+print(f"Mean gap to the actual cost over the ten groups: {gaps}")
 ```
 
 ```console
