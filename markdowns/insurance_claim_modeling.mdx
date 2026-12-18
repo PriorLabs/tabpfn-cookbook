@@ -240,7 +240,10 @@ TabPFN-4 takes the raw table, text columns and missing values included. Both rec
 - `sample_weight` takes the exposure, so a policy in force for one month counts for a twelfth of one in force all year.
 - The severity model learns the cost of a claim on a log scale (`1_plus_log`), because claim sizes are heavily skewed.
 
-**We recommend the two-stage recipe.** It has the structure actuaries already use, and in the tests below its price level is 8% from 1.0 on average, close to the GLMs. The one-stage recipe is the shortest way to a good ranking: one `fit` call and no claim counts. Check its price level before use.
+**Both recipes are good options; which one fits depends on what you need.**
+
+- **One-stage** is the simplest: one `fit` call and no claim counts. In the tests below it ranks as well as the two-stage recipe in most tests. Its price level tends to be high, so check it.
+- **Two-stage** has the structure actuaries already use and gives frequency and severity separately. Its price level is 8% from 1.0 on average, close to the GLMs.
 
 ```python
 from tabpfn_client import TabPFNRegressor
@@ -556,19 +559,19 @@ An insurer that prices with the GLM charges group 1 too much and group 10 too li
 Set your API key as in Setup, then copy the *TabPFN-4 recipes* cell above and call a recipe on your own data. The cell has its own imports, and it stops with an error if an exposure is not above zero, a cost is negative, or costs and claim counts do not match. A recipe needs only arrays you already have: the rating factors `X` as a DataFrame (text columns and missing values are fine), and per policy the exposure (how long it was in force, in years), the number of claims and the claim cost.
 
 ```python
-price = tabpfn_two_stage(X_train, years_train, claims_train, cost_train)  # recommended
-# Without claim counts, use the one-stage recipe instead:
-# price = tabpfn_one_stage(X_train, years_train, cost_train)
+price = tabpfn_one_stage(X_train, years_train, cost_train)
+# Or, with claim counts, frequency x severity:
+# price = tabpfn_two_stage(X_train, years_train, claims_train, cost_train)
 
 premium = price(X_new)  # expected claim cost per year of cover
 ```
 
-**Or let your coding agent do it.** Point it at this notebook and your policy table, and ask for the two-stage recipe, or the one-stage recipe if you have no claim counts.
+**Or let your coding agent do it.** Point it at this notebook and your policy table, and ask for the one-stage or the two-stage recipe.
 
 ## Takeaways
 
 - **Better ranking.** A TabPFN-4 recipe has the highest Gini in 8 of 8 tests, on three portfolios and five kinds of split. Against the two-stage GLM, the two-stage recipe is clearly ahead in five tests and level in three.
 - **Close on calibration.** The two-stage recipe is 8% from the right price level on average, against 6% and 8% for the two GLMs, with no correction factor.
-- **A few lines, no feature engineering.** Two-stage, which we recommend: frequency with `presets="zero_inflated"` and the exposure as `sample_weight`, times severity on a log scale. One-stage: a single `fit` call with the same ranking; check its price level.
+- **Two recipes, a few lines each, no feature engineering.** One-stage: a single `fit` call and no claim counts, with a ranking as good as two-stage in most tests; check its price level. Two-stage: frequency with `presets="zero_inflated"` and the exposure as `sample_weight`, times severity on a log scale; closer on price level.
 
 A production tariff also has to explain its prices: see the [interpretability cookbook](https://docs.priorlabs.ai/cookbook/interpret_results).
