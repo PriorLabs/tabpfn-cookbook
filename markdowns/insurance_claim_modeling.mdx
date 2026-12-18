@@ -35,15 +35,15 @@ colab_url: https://colab.research.google.com/github/PriorLabs/tabpfn-cookbook/bl
 {/* cookbook-colab:end process_markdown.py */}
 </div>
 {/* cookbook-meta:end process_markdown.py */}
-*TabPFN-4 out-ranks the GLM in 8 of 8 tests and is just as well calibrated: no feature engineering, no tuning, no GPU.*
+*TabPFN-4 has the highest Gini in 8 of 8 tests, clearly so in five, and its two-stage recipe is nearly as well calibrated as the GLM: no feature engineering, no tuning, no GPU.*
 
 An insurer prices a policy before it knows the cost. Most policies make no claim, so the target is *zero-inflated*, and policies run for different lengths of time. The quantity to predict is the **pure premium**: the expected claim cost per year of cover.
 
 [TabPFN-4](https://priorlabs.ai/technical-reports/tabpfn-4-preview) is a tabular foundation model: it takes the table as context in a single forward pass, with no training and no feature engineering. This notebook gives two **TabPFN-4 recipes** for the pure premium, each a few lines through the Prior Labs API, and tests them against the model that pricing teams use, the **GLM**.
 
 - **Data:** three public motor portfolios from Spain, France and Belgium, 1.2 million policies in total.
-- **Tests:** eight train/test splits: by time, by policyholder, by region, and at random.
-- **Result:** a TabPFN-4 recipe has the highest Gini in all eight tests, and the two-stage recipe prices the portfolios as accurately as the GLM.
+- **Tests:** eight train/test splits: by time, by policyholder, by identical rating factors, by region, and at random.
+- **Result:** a TabPFN-4 recipe has the highest Gini in all eight tests. Its two-stage recipe is 8% from the right price level on average, against 6% and 8% for the two GLMs.
 - **Recipes:** copy the one-stage or the two-stage recipe below and run it on your own portfolio.
 
 ## Setup
@@ -59,6 +59,7 @@ TabPFN-4 runs on the Prior Labs API, so the notebook needs an API key and no GPU
 ```
 
 ```python
+import hashlib
 import os
 import time
 import warnings
@@ -66,6 +67,7 @@ from collections import namedtuple
 from functools import partial
 from getpass import getpass
 from pathlib import Path
+from urllib.request import urlretrieve
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -78,8 +80,6 @@ from sklearn.metrics import auc, mean_gamma_deviance, mean_poisson_deviance, mea
 from sklearn.model_selection import GroupShuffleSplit
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import KBinsDiscretizer, OneHotEncoder
-from tabpfn_client import TabPFNRegressor
-from tabpfn_client.api_models import ModelVersion
 
 %config InlineBackend.figure_format = "retina"
 warnings.simplefilter("ignore")
@@ -105,22 +105,31 @@ Three public motor insurance portfolios. Each row is one policy, with its rating
 |---|---|---|---|
 | **Spain**, all coverages, 2022–2024 | 354,000 policy-years | [Espinosa, Lledó and Atance (2026)](https://data.mendeley.com/datasets/sw4jmdb2sm/1) | CC BY 4.0 |
 | **France**, third-party liability, about 2011–2013 (freMTPL2) | 669,000 policies | [OpenML 41214](https://www.openml.org/d/41214) and [41215](https://www.openml.org/d/41215) | CC0 |
-| **Belgium**, third-party liability, 1997 (beMTPL97) | 163,000 policies | [CASdatasets](https://github.com/dutangc/CASdatasets), deposited at [doi:10.57745/P0KHAG](https://doi.org/10.57745/P0KHAG) | Etalab 2.0 |
+| **Belgium**, third-party liability, 1997 (beMTPL97) | 163,000 policies | [CASdatasets](https://github.com/dutangc/CASdatasets) R package | GPL (≥ 2) |
 
-The notebook loads one [prepared file per portfolio](https://github.com/PriorLabs/tabpfn-cookbook/tree/main/datasets/insurance_claim_modeling) from this repository; [`prepare_insurance_data.py`](https://github.com/PriorLabs/tabpfn-cookbook/blob/main/scripts/prepare_insurance_data.py) rebuilds them from the sources. The claim costs are as recorded, with no cap on large losses. The Belgian file leaves out `sex`, which insurers in the EU may not use for pricing.
+The notebook loads one [prepared file per portfolio](https://github.com/PriorLabs/tabpfn-cookbook/tree/main/datasets/insurance_claim_modeling) from this repository, pinned to a commit and checked against its SHA-256; [`prepare_insurance_data.py`](https://github.com/PriorLabs/tabpfn-cookbook/blob/main/scripts/prepare_insurance_data.py) rebuilds them from the sources. The claim costs are as recorded, with no cap on large losses. The Belgian file leaves out `sex`, which insurers in the EU may not use for pricing.
 
 ```python
-REPO = "https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main"
-DATA = Path("../datasets/insurance_claim_modeling")  # in a checkout of the repository
-if not DATA.exists():  # for example on Colab
-    DATA = f"{REPO}/datasets/insurance_claim_modeling"
+COMMIT = "09c6ea76d35b3b4b27fc569428ec246eeb3a2989"  # the data files that the checksums belong to
+REPO = f"https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/{COMMIT}"
+DATA = Path("../datasets/insurance_claim_modeling")
+SHA256 = {
+    "Spain": "f5728b1d6b6e8e1d73c2f6ef5a0edccf35f2322a41036a9dfcdf8e587d7c1261",
+    "France": "73cf61a40722cd043be66eeaac09dd0eb5377f22cd0a59f561fca74f03224bcb",
+    "Belgium": "cda4a089c54f08152fe33620977bee763f141a51b252554a1590b640d47f92de",
+}
 TARGETS = ["years", "claims", "cost"]      # exposure in years, number of claims, claim cost
 KEYS = ["insured_id", "year", "postcode"]  # used to split the rows, not to price them
 Portfolio = namedtuple("Portfolio", ["X", *TARGETS, "keys"])
 
 
 def load(name):
-    table = pd.read_csv(f"{DATA}/{name.lower()}.csv.gz")
+    path = DATA / f"{name.lower()}.csv.gz"
+    if not path.exists():  # outside a checkout of the repository, for example on Colab
+        path.parent.mkdir(parents=True, exist_ok=True)
+        urlretrieve(f"{REPO}/datasets/insurance_claim_modeling/{path.name}", path)
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == SHA256[name]
+    table = pd.read_csv(path)
     X = table.drop(columns=TARGETS + KEYS, errors="ignore")  # the rating factors
     targets = (table[column].to_numpy(float) for column in TARGETS)
     return Portfolio(X, *targets, table.filter(KEYS))
@@ -155,12 +164,12 @@ A model that looks good on one split can look worse on another, so each portfoli
 | **Time** | Spain | The 2024 policies, renewals included; the models learn from 2022–2023. This is how a tariff is used. |
 | **Policyholder** | Spain | 25% of the policyholders, with all their years. |
 | **Grouped** | France | 25% of the policies. The data has no policy id, but 38% of its rows share all nine rating factors with another row; such rows stay on the same side. |
-| **Region** | France, Belgium | 25% of the regions (France) or postcodes (Belgium): places the models have not seen. |
+| **Region** | France, Belgium | 25% of the regions (France) or postcodes (Belgium): places the models have not seen. No model gets the region or the postcode as a rating factor in this test. |
 | **Random** | all three | 25% of the rows, with no grouping. A Spanish policyholder's years and identical French rows can then land on both sides, which flatters every model. |
 
 A group only decides on which side its rows go. The claim cost differs from row to row inside a group, so every model is fitted and scored on single policy rows.
 
-In every test, 20% of the remaining rows are **validation rows**. Only the GLMs use them, to pick their regularisation strength.
+In every test, 20% of the remaining groups are held out as **validation rows**; in the random splits that is 20% of the rows. Only the GLMs use them, to pick their regularisation strength.
 
 ```python
 def split(groups, test=None):
@@ -231,11 +240,16 @@ TabPFN-4 takes the raw table, text columns and missing values included. Both rec
 - `sample_weight` takes the exposure, so a policy in force for one month counts for a twelfth of one in force all year.
 - The severity model learns the cost of a claim on a log scale (`1_plus_log`), because claim sizes are heavily skewed.
 
-**We recommend the two-stage recipe.** It has the structure actuaries already use, and in the tests below its price level needs no correction. The one-stage recipe is the shortest way to a good ranking: one `fit` call and no claim counts. Check its price level before use.
+**We recommend the two-stage recipe.** It has the structure actuaries already use, and in the tests below its price level is 8% from 1.0 on average, close to the GLMs. The one-stage recipe is the shortest way to a good ranking: one `fit` call and no claim counts. Check its price level before use.
 
 ```python
+from tabpfn_client import TabPFNRegressor
+from tabpfn_client.api_models import ModelVersion
+
+
 def tabpfn_one_stage(X, years, cost):
     """One model: the claim cost per year of cover."""
+    assert (years > 0).all() and (cost >= 0).all()
     model = TabPFNRegressor.create_default_for_version(ModelVersion.V4, presets="zero_inflated")
     model.fit(X, cost / years, sample_weight=years)
     return model.predict
@@ -243,6 +257,8 @@ def tabpfn_one_stage(X, years, cost):
 
 def tabpfn_two_stage(X, years, claims, cost):
     """Two models: claims per year of cover x cost of one claim."""
+    assert (years > 0).all() and (cost >= 0).all()
+    assert ((claims > 0) == (cost > 0)).all()  # a claim count for every cost, and no other
     had_claim = claims > 0
     frequency = TabPFNRegressor.create_default_for_version(ModelVersion.V4, presets="zero_inflated")
     frequency.fit(X, claims / years, sample_weight=years)
@@ -335,6 +351,8 @@ premiums, scores = {}, []
 for (name, how), (train, val, test) in tests.items():
     start = time.perf_counter()
     p = portfolios[name]
+    if (name, how) == ("France", "Region"):  # the test regions are new, so no model gets the region
+        p = p._replace(X=p.X.drop(columns="Region"))
     X, years, claims, cost = p.X.iloc[train], p.years[train], p.claims[train], p.cost[train]
     premiums[name, how] = {
         "GLM, one-stage": glm_one_stage(p, train, val)[test],
@@ -358,14 +376,14 @@ scores = pd.DataFrame(scores).set_index(["Test", "Model"])
 ```
 
 ```console
-Spain, Time: 54 s
+Spain, Time: 58 s
 Spain, Policyholder: 55 s
 Spain, Random: 54 s
 France, Grouped: 75 s
-France, Region: 77 s
-France, Random: 80 s
-Belgium, Region: 22 s
-Belgium, Random: 21 s
+France, Region: 71 s
+France, Random: 75 s
+Belgium, Region: 21 s
+Belgium, Random: 23 s
 ```
 
 ## Results
@@ -421,7 +439,7 @@ print(f"Average distance of the price level from 1.0: {distances}")
 Highest Gini: a TabPFN-4 recipe in 8 of 8 tests
 TabPFN-4, two-stage minus GLM, one-stage: ahead in 8 of 8 tests, by +0.004 to +0.088 Gini
 TabPFN-4, two-stage minus GLM, two-stage: ahead in 8 of 8 tests, by +0.002 to +0.076 Gini
-Average distance of the price level from 1.0: GLM, one-stage 8%, GLM, two-stage 8%, TabPFN-4, one-stage 14%, TabPFN-4, two-stage 8%
+Average distance of the price level from 1.0: GLM, one-stage 8%, GLM, two-stage 6%, TabPFN-4, one-stage 12%, TabPFN-4, two-stage 8%
 ```
 
 ![Results](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/insurance_claim_modeling/plot-01.png)
@@ -430,8 +448,8 @@ Average distance of the price level from 1.0: GLM, one-stage 8%, GLM, two-stage 
 
 **A TabPFN-4 recipe has the highest Gini in all eight tests.** In the chart the blue dots are to the right of the orange ones in every row; the table below has the numbers.
 
-- **Against the two-stage GLM**, the stronger baseline, the two-stage recipe is ahead in all eight tests: by 0.04 to 0.08 Gini on the French portfolio, 0.02 on the Spanish time test and less than 0.01 on the Belgian portfolio.
-- **The two recipes rank about alike**, except on the French region test, where the two-stage recipe is clearly ahead (0.238 against 0.209).
+- **Against the two-stage GLM**, the stronger baseline, the two-stage recipe is clearly ahead in five tests: by 0.04 to 0.08 Gini on the French portfolio and by 0.02 on the Spanish time and random tests. In the other three (Spain by policyholder and both Belgian tests) its lead is under 0.01, so those are level.
+- **The two recipes rank about alike**, except on the French region test, where the two-stage recipe is clearly ahead (0.245 against 0.221).
 
 ```python
 ranking.round(3)
@@ -444,7 +462,7 @@ Spain, Time                   0.247           0.268                0.290        
 Spain, Policyholder           0.254           0.261                0.272                0.267
 Spain, Random                 0.218           0.224                0.244                0.242
 France, Grouped               0.258           0.295                0.338                0.338
-France, Region                0.175           0.191                0.209                0.238
+France, Region                0.173           0.199                0.221                0.245
 France, Random                0.372           0.384                0.462                0.460
 Belgium, Region               0.266           0.280                0.288                0.286
 Belgium, Random               0.290           0.292                0.298                0.294
@@ -452,11 +470,11 @@ Belgium, Random               0.290           0.292                0.298        
 
 ### Calibration
 
-**In five of the eight tests the one-stage recipe is as well calibrated as the GLMs:** its price level is within 6% of 1.0. In the other three it is more than 20% too high. Use the two-stage recipe there, or scale the premiums by one factor fitted on separate data.
+**The one-stage recipe tends to price too high.** Its price level is within 6% of 1.0 on the three Spanish tests and the French grouped test, and 14% to 37% too high on the French region test and both Belgian tests. Use the two-stage recipe there, or scale the premiums by one factor fitted on separate data.
 
-**The two-stage recipe is better still:** 8% from 1.0 on average, like both GLMs and against 14% for the one-stage recipe, with no correction factor.
+**The two-stage recipe is close to the GLMs.** Its price level is 8% from 1.0 on average, against 6% for the two-stage GLM and 8% for the one-stage GLM, with no correction factor. In single tests it ranges from 0.78 to 1.15. Its Tweedie deviance, which scores ranking and price level together, is lower than both GLMs' in seven tests and slightly higher on the Belgian random split.
 
-**One large loss can move the price level of a test.** On the French random split a single policy holds 23% of the claim cost in the test set, and all four models are too low there.
+**One large loss can move the price level of a test.** On the French random split a single policy holds 23% of the claim cost in the test set. The test rows cost 201 per year against 156 in training, so three models are 22% to 25% too low, and the one-stage recipe reads 0.96 only because it prices high.
 
 ```python
 pd.concat({"Price level": levels, "Tweedie deviance": by_test("Tweedie deviance")}, axis=1).round(2)
@@ -470,7 +488,7 @@ Spain, Time                   0.94           0.94                0.98           
 Spain, Policyholder           1.02           1.01                1.05                1.02            91.66          91.41               91.02               91.12
 Spain, Random                 1.01           1.00                1.04                1.02            94.28          93.98               93.34               93.40
 France, Grouped               0.87           0.90                1.06                0.99            88.22          86.65               84.39               84.28
-France, Region                0.88           0.87                1.23                1.11            87.64          88.16               86.27               85.79
+France, Region                0.93           0.99                1.14                1.09            87.48          87.01               85.81               85.62
 France, Random                0.76           0.75                0.96                0.78            91.92          91.48               85.42               85.89
 Belgium, Region               0.96           0.98                1.27                1.03            77.97          78.03               78.19               77.49
 Belgium, Random               1.04           1.04                1.37                1.15            75.36          75.40               76.59               75.44
@@ -535,12 +553,12 @@ An insurer that prices with the GLM charges group 1 too much and group 10 too li
 
 ## Use the recipes on your own portfolio
 
-Copy the two functions from the *TabPFN-4 recipes* cell above and call them on your own data. They need only arrays you already have: the rating factors `X` as a DataFrame (text columns and missing values are fine), and per policy the exposure (how long it was in force, in years), the number of claims and the claim cost.
+Set your API key as in Setup, then copy the *TabPFN-4 recipes* cell above and call a recipe on your own data. The cell has its own imports, and it stops with an error if an exposure is not above zero, a cost is negative, or costs and claim counts do not match. A recipe needs only arrays you already have: the rating factors `X` as a DataFrame (text columns and missing values are fine), and per policy the exposure (how long it was in force, in years), the number of claims and the claim cost.
 
 ```python
 price = tabpfn_two_stage(X_train, years_train, claims_train, cost_train)  # recommended
-# or, if you have no claim counts:
-price = tabpfn_one_stage(X_train, years_train, cost_train)
+# Without claim counts, use the one-stage recipe instead:
+# price = tabpfn_one_stage(X_train, years_train, cost_train)
 
 premium = price(X_new)  # expected claim cost per year of cover
 ```
@@ -549,8 +567,8 @@ premium = price(X_new)  # expected claim cost per year of cover
 
 ## Takeaways
 
-- **Better ranking in every test.** A TabPFN-4 recipe has the highest Gini in 8 of 8 tests, on three portfolios and four kinds of split.
-- **Just as well calibrated.** The two-stage recipe is 8% from the right price level on average, like both GLMs, with no correction factor.
+- **Better ranking.** A TabPFN-4 recipe has the highest Gini in 8 of 8 tests, on three portfolios and five kinds of split. Against the two-stage GLM, the two-stage recipe is clearly ahead in five tests and level in three.
+- **Close on calibration.** The two-stage recipe is 8% from the right price level on average, against 6% and 8% for the two GLMs, with no correction factor.
 - **A few lines, no feature engineering.** Two-stage, which we recommend: frequency with `presets="zero_inflated"` and the exposure as `sample_weight`, times severity on a log scale. One-stage: a single `fit` call with the same ranking; check its price level.
 
 A production tariff also has to explain its prices: see the [interpretability cookbook](https://docs.priorlabs.ai/cookbook/interpret_results).

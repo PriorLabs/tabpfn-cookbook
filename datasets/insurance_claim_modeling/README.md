@@ -35,7 +35,7 @@ SHA-256: `73cf61a40722cd043be66eeaac09dd0eb5377f22cd0a59f561fca74f03224bcb`.
 
 ## `belgium.csv.gz`
 
-Source: beMTPL97 from the [CASdatasets](https://github.com/dutangc/CASdatasets) collection by Christophe Dutang and Arthur Charpentier, deposited at Recherche Data Gouv, DOI [10.57745/P0KHAG](https://doi.org/10.57745/P0KHAG). Licence of the deposit: [Etalab Open Licence 2.0](https://spdx.org/licenses/etalab-2.0.html). The file was read from the collection's repository at commit `c86358f`.
+Source: beMTPL97 from the [CASdatasets](https://github.com/dutangc/CASdatasets) R package by Christophe Dutang and Arthur Charpentier, read from the package's repository at commit `c86358f`. Licence of the package: GPL (>= 2). The same collection is deposited at Recherche Data Gouv, DOI [10.57745/P0KHAG](https://doi.org/10.57745/P0KHAG), under the [Etalab Open Licence 2.0](https://spdx.org/licenses/etalab-2.0.html); this file was not taken from that deposit.
 
 Changes:
 
