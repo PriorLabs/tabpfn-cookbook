@@ -42,7 +42,7 @@ TabPFN reads your training table each time it predicts, and gives more attention
 The attention readout needs the local TabPFN package, version 10.5.0 or later, with a TabPFN 3 or 3.5 model (3.5 is the default). The hosted API does not return attention weights. A GPU is recommended. If the model asks for access, add `TABPFN_TOKEN` to Colab secrets.
 
 ```python
-!pip install -q --upgrade "tabpfn>=10.5.0" pandas matplotlib
+!pip install -q --upgrade "tabpfn==10.5.0" "numpy==2.4.6" "pandas==2.3.3" "scikit-learn==1.9.0" "matplotlib==3.11.2"
 ```
 
 ```python
@@ -81,9 +81,11 @@ For one test row, the readout gives one weight per training row. The weights sum
 
 The probability is the total weight of the "heart disease" rows only: A + C = 0.5 + 0.2 = **0.7**. Row B holds the other 0.3, which is the probability of "no disease".
 
-**Regression: the direction comes from the training mean.** There are no classes here. A row pulls up if its target is above the mean of the training targets, and down if it is below. The score is `weight × (target − training mean)`. Say the training mean is 24 mpg:
+**Regression: the direction comes from the training mean.** There are no classes here, so we need a reference point. We use the training mean because it is the natural guess when you know nothing about the car. The scores then show which rows move the prediction away from that guess.
 
-| Training row | Weight | Target | Distance from the mean (24) | Pull away from the mean |
+A row pulls up if its target is above the training mean, and down if it is below. Up and down are relative to this mean, not to the final prediction. The score is `weight × (target − training mean)`. Say the training mean is 24 mpg:
+
+| Training row | Weight | Known mpg | Distance from the mean (24) | Pull away from the mean |
 |---|---|---|---|---|
 | A | 0.5 | 30 mpg | +6 | 🔴 up, +3.0 |
 | B | 0.3 | 20 mpg | −4 | 🔵 down, −1.2 |
@@ -116,7 +118,8 @@ def as_text(value):
     return value if isinstance(value, str) else f"{value:g}"
 
 
-def show_rows(X_train, targets, scores, query, title, sides, names, query_name, score_format, k=5):
+def show_rows(X_train, targets, scores, query, title, sides, names, query_name, score_format,
+              prediction="?", k=5):
     """Draw the k strongest rows in each direction, with the test row at the bottom."""
     order = np.argsort(-scores)
     picked = np.r_[order[:k], order[-k:]]
@@ -145,7 +148,7 @@ def show_rows(X_train, targets, scores, query, title, sides, names, query_name, 
 
     ax.add_patch(plt.Rectangle((left, y_query - 0.5), n_cols - 0.4 - left, 1, fill=False, lw=1.5))
     ax.text(left - 0.1, y_query, query_name, ha="right", va="center", fontsize=9, weight="bold")
-    ax.text(center, y_query, "?", weight="bold", **cell)
+    ax.text(center, y_query, prediction, weight="bold", **cell)
     for j, col in enumerate(X_train):
         ax.text(j, y_query, as_text(query[col]), weight="bold", **cell)
         ax.text(j, -0.65, textwrap.fill(col, 11, break_long_words=False), ha="center", va="bottom", fontsize=7.8)
@@ -283,7 +286,7 @@ for ax, q in zip(axes, [certain_car, uncertain_car]):
     above = mpg_pred[q] > mean_mpg
     ax.annotate(f"prediction\n{mpg_pred[q]:.1f}", (mpg_pred[q], top), xytext=(-5 if above else 5, -2),
                 textcoords="offset points", ha="right" if above else "left", va="top", fontsize=9, weight="bold")
-    ax.set(ylim=(0, top), xlabel="Mpg of the training car", ylabel="Attention weight")
+    ax.set(ylim=(0, top), xlabel="Mpg of the training car\n(blue pulls down, red pulls up)", ylabel="Attention weight")
     ax.set_title(names.loc[C_test.index[q]], loc="left", fontsize=11, weight="bold")
     ax.spines[["top", "right"]].set_visible(False)
 plt.tight_layout()
@@ -294,14 +297,17 @@ plt.show()
 
 The Ford leans on cars far below the mean, so they pull its prediction down. The pickup leans on cars far above the mean, so they pull it up. The weighted average follows the prediction closely in order but covers a smaller range, so read the scores as a ranking, not as exact mpg.
 
+Now the full rows. An average car gets 23.5 mpg. **Why does this Ford get only 12.3?**
+
 ```python
 def show_car(q, case):
     show_rows(
-        C_train, mpg_train, car_scores[q], C_test.iloc[q],
+        C_train, mpg_train.rename("Mpg (higher\n= less fuel)"), car_scores[q], C_test.iloc[q],
         title=f"{case}: TabPFN predicts {mpg_pred[q]:.1f} mpg "
               f"(training mean {mean_mpg:.1f}), truth is {mpg_test.iloc[q]:g}",
         sides=("above the\nmean:\npulls up", "below the\nmean:\npulls down"),
         names=names.loc[C_train.index], query_name=names.loc[C_test.index[q]], score_format="{:+.2f}",
+        prediction=f"predicted\n{mpg_pred[q]:.1f}",
     )
 
 
