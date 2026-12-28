@@ -1,10 +1,11 @@
 ---
 title: See Which Training Rows Drive a TabPFN Prediction
-description: Interpret TabPFN predictions as weighted votes from training rows with
-  the ManyClassDecoder readout
+description: Find the training rows that pull a TabPFN classification or regression
+  prediction up or down, and check them by removing the rows
 cookbookTags:
 - interpretability
 - classification
+- regression
 authors:
 - name: Eliott Kalfon
   linkedin: https://www.linkedin.com/in/eliott-kalfon/
@@ -30,25 +31,23 @@ colab_url: https://colab.research.google.com/github/PriorLabs/tabpfn-cookbook/bl
 {/* cookbook-colab:end process_markdown.py */}
 </div>
 {/* cookbook-meta:end process_markdown.py */}
-*Follow one prediction back to the training rows that voted for it.*
+*Follow a prediction back to the training rows behind it, for a class or for a number.*
 
-The final predicted label of TabPFN is an attention-weighted average over context labels. This means that each classification prediction is a weighted vote over actual context labels. In this cookbook, you will see how to see exactly which rows TabPFN attended to to generate a prediction. We will use the heart-statlog dataset as example.
+TabPFN reads your training table each time it predicts, and gives more attention to some rows than to others. We use this attention to find the past examples that pull a prediction 🔴 **up** or 🔵 **down**, first for heart disease (classification), then for the fuel economy of cars (regression).
 
-> This explains the model's computation. It does not show that a training row caused heart disease, and it is not medical advice.
+> The scores describe the model, not the world. Nothing here is medical advice.
 
 ## Setup
 
-*Install the local TabPFN model, the decoder helpers, and UMAP for clear 2D views.*
-
-The decoder readout needs the local model because it reads an internal attention layer. The hosted API does not expose this layer.
+The attention readout needs the local TabPFN package, version 10.5.0 or later, with a TabPFN 3 or 3.5 model (3.5 is the default). The hosted API does not return attention weights. A GPU is recommended. If the model asks for access, add `TABPFN_TOKEN` to Colab secrets.
 
 ```python
-!pip install -q --upgrade "tabpfn>=8.4.0" tabpfn-extensions umap-learn matplotlib
+!pip install -q --upgrade "tabpfn==10.5.0" "numpy==2.4.6" "pandas==2.3.3" "scikit-learn==1.9.0" "matplotlib==3.11.2"
 ```
 
 ```python
 import os
-import warnings
+import textwrap
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -56,369 +55,335 @@ import pandas as pd
 from sklearn.datasets import fetch_openml
 from sklearn.model_selection import train_test_split
 
-from tabpfn_extensions import TabPFNClassifier
-from tabpfn_extensions.interpretability import (
-    class_vote,
-    get_decoder_readout,
-    plot_decoder_readout,
-)
+from tabpfn import TabPFNClassifier, TabPFNRegressor
 
-warnings.filterwarnings("ignore", message="n_jobs value 1 overridden")
-plt.style.use("seaborn-v0_8-whitegrid")
-CLASS_NAMES = ["no disease", "heart disease"]
-CLASS_COLORS = ["#2A78D6", "#EB6834"]
-```
-
-If the model asks for access, add `TABPFN_TOKEN` to Colab secrets. This cell leaves existing local authentication unchanged.
-
-```python
 try:
     from google.colab import userdata
 
-    token = userdata.get("TABPFN_TOKEN")
-    if token:
-        os.environ["TABPFN_TOKEN"] = token
+    os.environ["TABPFN_TOKEN"] = userdata.get("TABPFN_TOKEN")
 except Exception:
-    pass
+    pass  # not on Colab, or no secret: keep the existing authentication
+
+UP, DOWN = "#E34948", "#2A78D6"
 ```
 
-## Load Heart Statlog
+## From attention to a score
 
-*Use short names so the rows stay easy to scan.*
+For one test row, the readout gives one weight per training row. The weights sum to 1. The training row's target tells us in which direction it pulls.
 
-Heart Statlog has 270 rows, 13 patient features, and two classes. We keep 200 rows for training and 70 for testing.
+**Classification: the direction comes from the label.** We follow the probability of heart disease.
+
+| Training row | Weight | Label | Pull on P(heart disease) |
+|---|---|---|---|
+| A | 0.5 | heart disease | 🔴 up, +0.5 |
+| B | 0.3 | no disease | 🔵 down, −0.3 |
+| C | 0.2 | heart disease | 🔴 up, +0.2 |
+
+The probability is the total weight of the "heart disease" rows only: A + C = 0.5 + 0.2 = **0.7**. Row B holds the other 0.3, which is the probability of "no disease".
+
+**Regression: the direction comes from the training mean.** There are no classes here, so we need a reference point. We use the training mean because it is the natural guess when you know nothing about the car. The scores then show which rows move the prediction away from that guess.
+
+A row pulls up if its target is above the training mean, and down if it is below. Up and down are relative to this mean, not to the final prediction. The score is `weight × (target − training mean)`. Say the training mean is 24 mpg:
+
+| Training row | Weight | Known mpg | Distance from the mean (24) | Pull away from the mean |
+|---|---|---|---|---|
+| A | 0.5 | 30 mpg | +6 | 🔴 up, +3.0 |
+| B | 0.3 | 20 mpg | −4 | 🔵 down, −1.2 |
+| C | 0.2 | 22 mpg | −2 | 🔵 down, −0.4 |
+
+The pulls add up to +1.4, so the weighted average is 24 + 1.4 = **25.4 mpg**.
+
+One difference matters. In classification, the weights give the predicted probability directly. In regression, the model still transforms the result after this attention layer, so the score is an approximation.
+
+## Plotting the important dataset rows
+
+The function below draws one table per prediction: the five strongest rows in each direction, with the test row at the bottom. Bars on the right show the signed scores. Grey shading marks cells that are close to the test row's value. The shading shows similarity only.
 
 ```python
-RENAME = {
-    "age": "Age",
-    "sex": "Sex",
-    "chest": "Chest pain",
-    "resting_blood_pressure": "Resting BP",
-    "serum_cholestoral": "Cholesterol",
-    "fasting_blood_sugar": "High fasting sugar",
-    "resting_electrocardiographic_results": "Resting ECG",
-    "maximum_heart_rate_achieved": "Max heart rate",
-    "exercise_induced_angina": "Exercise angina",
-    "oldpeak": "ST depression",
-    "slope": "ST slope",
-    "number_of_major_vessels": "Blocked vessels",
-    "thal": "Thallium scan",
+def similarity(X_train, rows, query):
+    """1 = same value as the test row, 0 = different category or 1+ std away."""
+    result = pd.DataFrame(0.0, index=rows.index, columns=rows.columns)
+    for col in rows:
+        if pd.api.types.is_numeric_dtype(X_train[col]):
+            distance = (rows[col] - query[col]).abs() / X_train[col].std()
+            result[col] = (1 - distance).clip(0, 1).fillna(0)
+        else:
+            result[col] = (rows[col] == query[col]).astype(float)
+    return result.to_numpy()
+
+
+def as_text(value):
+    if pd.isna(value):
+        return "missing"
+    return value if isinstance(value, str) else f"{value:g}"
+
+
+def show_rows(X_train, targets, scores, query, title, sides, names, query_name, score_format,
+              prediction="?", k=5):
+    """Draw the k strongest rows in each direction, with the test row at the bottom."""
+    order = np.argsort(-scores)
+    picked = np.r_[order[:k], order[-k:]]
+    shade = similarity(X_train, X_train.iloc[picked], query)
+    n_cols, y_query = X_train.shape[1], 2 * k + 0.9
+    label_width = 0.6 + 0.09 * max(len(as_text(targets.iloc[i])) for i in picked)
+    left, center = -0.6 - label_width, -0.55 - label_width / 2
+
+    fig, (ax, bars) = plt.subplots(
+        1, 2, figsize=(4 + 1.02 * n_cols, 6.2), sharey=True,
+        gridspec_kw={"width_ratios": [n_cols + label_width + 0.3, 3], "wspace": 0.02},
+    )
+    cell = dict(ha="center", va="center", fontsize=9)
+    for n, i in enumerate(picked):
+        y, score = n + 0.4 * (n >= k), scores[i]
+        color = UP if score > 0 else DOWN
+        ax.text(left - 0.1, y, names.iloc[i], ha="right", va="center", fontsize=9)
+        ax.add_patch(plt.Rectangle((left, y - 0.46), 0.08, 0.92, color=color))
+        ax.text(center, y, as_text(targets.iloc[i]), weight="bold", **cell)
+        for j in range(n_cols):
+            ax.add_patch(plt.Rectangle((j - 0.48, y - 0.46), 0.96, 0.92, color=str(1 - 0.32 * shade[n, j])))
+            ax.text(j, y, as_text(X_train.iloc[i, j]), **cell)
+        bars.barh(y, score, height=0.6, color=color)
+        bars.annotate(score_format.format(score), (score, y), ha="left" if score > 0 else "right",
+                      va="center", xytext=(4 if score > 0 else -4, 0), textcoords="offset points", fontsize=8.5)
+
+    ax.add_patch(plt.Rectangle((left, y_query - 0.5), n_cols - 0.4 - left, 1, fill=False, lw=1.5))
+    ax.text(left - 0.1, y_query, query_name, ha="right", va="center", fontsize=9, weight="bold")
+    ax.text(center, y_query, prediction, weight="bold", **cell)
+    for j, col in enumerate(X_train):
+        ax.text(j, y_query, as_text(query[col]), weight="bold", **cell)
+        ax.text(j, -0.65, textwrap.fill(col, 11, break_long_words=False), ha="center", va="bottom", fontsize=7.8)
+    ax.text(center, -0.65, targets.name, ha="center", va="bottom", fontsize=7.8)
+
+    limit = 1.7 * np.abs(scores[picked]).max()
+    bars.plot([0, 0], [-0.5, 2 * k - 0.1], color="0.5", lw=0.8)
+    bars.text(-0.98 * limit, (k - 1) / 2, sides[0], va="center", fontsize=9.5, weight="bold")
+    bars.text(0.98 * limit, k + 0.4 + (k - 1) / 2, sides[1], ha="right", va="center", fontsize=9.5, weight="bold")
+    bars.set(xlim=(-limit, limit))
+    ax.set(xlim=(left - 0.05, n_cols - 0.35), ylim=(y_query + 0.6, -1.9))
+    ax.set_title(title, loc="left", fontsize=12, weight="bold")
+    ax.axis("off")
+    bars.axis("off")
+    plt.show()
+```
+
+## Classification: does this patient have heart disease?
+
+Heart Statlog has 270 patients and 13 features. We turn the codes into words and train on 200 patients.
+
+```python
+CODES = {
+    "sex": ("Sex", {0: "female", 1: "male"}),
+    "chest": ("Chest pain", {1: "typical", 2: "atypical", 3: "other pain", 4: "no pain"}),
+    "fasting_blood_sugar": ("High fasting sugar", {0: "no", 1: "yes"}),
+    "resting_electrocardiographic_results": ("Resting ECG", {0: "normal", 1: "ST-T", 2: "LV hyp."}),
+    "exercise_induced_angina": ("Exercise angina", {0: "no", 1: "yes"}),
+    "slope": ("ST slope", {1: "up", 2: "flat", 3: "down"}),
+    "thal": ("Thallium scan", {3: "normal", 6: "fixed", 7: "reversible"}),
 }
-CATEGORICAL = [
-    "Sex", "Chest pain", "High fasting sugar", "Resting ECG",
-    "Exercise angina", "ST slope", "Thallium scan",
-]
-```
+NUMERIC = {
+    "age": "Age", "resting_blood_pressure": "Resting BP", "serum_cholestoral": "Cholesterol",
+    "maximum_heart_rate_achieved": "Max heart rate", "oldpeak": "ST depression",
+    "number_of_major_vessels": "Major vessels",
+}
 
-```python
-heart = fetch_openml("heart-statlog", version=1, as_frame=True)
-X = heart.data.astype(float).rename(columns=RENAME)
-y = (heart.target == "present").astype(int)
-cat_idx = [X.columns.get_loc(name) for name in CATEGORICAL]
+raw = fetch_openml("heart-statlog", version=1, as_frame=True)
+heart = raw.data.astype(float)
+for column, (_, words) in CODES.items():
+    heart[column] = heart[column].map(words)
+heart = heart.rename(columns=NUMERIC | {c: name for c, (name, _) in CODES.items()})
+disease = raw.target.map({"present": "heart disease", "absent": "no disease"}).rename("Label")
 
 X_train, X_test, y_train, y_test = train_test_split(
-    X, y, train_size=200, test_size=70, random_state=42, stratify=y
+    heart, disease, train_size=200, random_state=42, stratify=disease
 )
 
-counts = pd.DataFrame({
-    "train": y_train.value_counts().sort_index(),
-    "test": y_test.value_counts().sort_index(),
-}).rename(index=dict(enumerate(CLASS_NAMES)))
-counts
+clf = TabPFNClassifier(softmax_temperature=1.0, random_state=42)
+clf.fit(X_train, y_train)
+p_disease = clf.predict_proba(X_test)[:, list(clf.classes_).index("heart disease")]
+
+weights = clf.get_attention_readout(X_test)  # one row per test patient, one column per training patient
+heart_scores = weights * np.where(y_train == "heart disease", 1, -1)
+
+rebuilt = weights[:, y_train == "heart disease"].sum(axis=1)
+print(f"Largest gap between summed weights and predict_proba: {np.abs(rebuilt - p_disease).max():.5f}")
 ```
 
 ```console
-               train  test
-class
-no disease       111    39
-heart disease     89    31
+Largest gap between summed weights and predict_proba: 0.00005
 ```
 
+We look at two patients: the most confident prediction of heart disease and the prediction closest to 50%.
+
 ```python
-ax = counts.plot.bar(
-    color=["#9EC5F8", "#F6B99F"], figsize=(7, 3.5), rot=0, width=0.72
-)
-ax.set(title="Heart Statlog split", xlabel="", ylabel="Rows")
-ax.legend(frameon=False)
+def show_patient(q, case):
+    show_rows(
+        X_train, y_train, heart_scores[q], X_test.iloc[q],
+        title=f"{case}: P(heart disease) = {p_disease[q]:.2f}, truth is \"{y_test.iloc[q]}\"",
+        sides=("pulls up", "pulls down"), names="patient " + X_train.index.to_series().astype(str),
+        query_name="test patient", score_format="{:+.2%}",
+    )
+
+
+confident, uncertain = p_disease.argmax(), np.abs(p_disease - 0.5).argmin()
+show_patient(confident, "Confident")
+```
+
+![Classification: does this patient have heart disease?](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/decoder_readout/plot-01.png)
+
+The rows that pull up are patients much like this one: men with no chest pain, exercise angina and a flat ST slope, all with heart disease. Almost nothing pulls down. A score of +4% means that this row alone adds 4 points to the probability.
+
+```python
+show_patient(uncertain, "Uncertain")
+```
+
+![Classification: does this patient have heart disease?](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/decoder_readout/plot-02.png)
+
+Here both sides have real weight: similar patients have different labels, so the probability stays close to 50%.
+
+## Regression: how many miles per gallon?
+
+Auto MPG describes 398 cars from 1970 to 1982. The target is miles per gallon (mpg): higher means less fuel. TabPFN sees seven features. It does not see the car name, which we only use to label the rows.
+
+```python
+URL = "https://raw.githubusercontent.com/mwaskom/seaborn-data/master/mpg.csv"
+cars = pd.read_csv(URL).rename(columns=lambda c: c.replace("_", " ").capitalize())
+names, mpg = cars.pop("Name"), cars.pop("Mpg")
+C_train, C_test, mpg_train, mpg_test = train_test_split(cars, mpg, train_size=300, random_state=42)
+
+reg = TabPFNRegressor(random_state=42)
+reg.fit(C_train, mpg_train)
+mpg_pred = reg.predict(C_test)
+low, high = reg.predict(C_test, output_type="quantiles", quantiles=[0.1, 0.9])
+
+car_weights = reg.get_attention_readout(C_test)
+mean_mpg = mpg_train.mean()
+car_scores = car_weights * (mpg_train.to_numpy() - mean_mpg)
+
+weighted_average = mean_mpg + car_scores.sum(axis=1)
+print(f"Training mean: {mean_mpg:.1f} mpg")
+print(f"Correlation between weighted average and prediction: {np.corrcoef(weighted_average, mpg_pred)[0, 1]:.3f}")
+```
+
+```console
+Training mean: 23.5 mpg
+Correlation between weighted average and prediction: 0.993
+```
+
+We take the car with the narrowest prediction interval and the car with the widest one. Each dot below is a training car. Its colour depends only on its side of the training mean.
+
+```python
+certain_car, uncertain_car = (high - low).argmin(), (high - low).argmax()
+
+fig, axes = plt.subplots(1, 2, figsize=(11, 3.7), sharex=True)
+for ax, q in zip(axes, [certain_car, uncertain_car]):
+    ax.scatter(mpg_train, car_weights[q], s=28, alpha=0.7, edgecolor="white", lw=0.6,
+               color=np.where(mpg_train > mean_mpg, UP, DOWN))
+    top = 1.3 * car_weights[q].max()
+    ax.axvline(mean_mpg, color="0.4", lw=1, ls="--")
+    ax.axvline(mpg_pred[q], color="black", lw=1.5)
+    ax.annotate(f"training mean\n{mean_mpg:.1f}", (mean_mpg, top), xytext=(5, -2),
+                textcoords="offset points", va="top", fontsize=9, color="0.3")
+    above = mpg_pred[q] > mean_mpg
+    ax.annotate(f"prediction\n{mpg_pred[q]:.1f}", (mpg_pred[q], top), xytext=(-5 if above else 5, -2),
+                textcoords="offset points", ha="right" if above else "left", va="top", fontsize=9, weight="bold")
+    ax.set(ylim=(0, top), xlabel="Mpg of the training car\n(blue pulls down, red pulls up)", ylabel="Attention weight")
+    ax.set_title(names.loc[C_test.index[q]], loc="left", fontsize=11, weight="bold")
+    ax.spines[["top", "right"]].set_visible(False)
 plt.tight_layout()
 plt.show()
 ```
 
-![Load Heart Statlog](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/decoder_readout/plot-01.png)
+![Regression: how many miles per gallon?](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/decoder_readout/plot-03.png)
 
-## Fit TabPFN
+The Ford leans on cars far below the mean, so they pull its prediction down. The pickup leans on cars far above the mean, so they pull it up. The weighted average follows the prediction closely in order but covers a smaller range, so read the scores as a ranking, not as exact mpg.
+
+Now the full rows. An average car gets 23.5 mpg. **Why does this Ford get only 12.3?**
 
 ```python
-X_train_array = X_train.to_numpy()
-X_test_array = X_test.to_numpy()
-y_train_array = y_train.to_numpy()
-y_test_array = y_test.to_numpy()
+def show_car(q, case):
+    show_rows(
+        C_train, mpg_train.rename("Mpg (higher\n= less fuel)"), car_scores[q], C_test.iloc[q],
+        title=f"{case}: TabPFN predicts {mpg_pred[q]:.1f} mpg "
+              f"(training mean {mean_mpg:.1f}), truth is {mpg_test.iloc[q]:g}",
+        sides=("above the\nmean:\npulls up", "below the\nmean:\npulls down"),
+        names=names.loc[C_train.index], query_name=names.loc[C_test.index[q]], score_format="{:+.2f}",
+        prediction=f"predicted\n{mpg_pred[q]:.1f}",
+    )
 
-clf = TabPFNClassifier(
-    categorical_features_indices=cat_idx,
-    softmax_temperature=1.0,
-    balance_probabilities=False,
-    random_state=42,
+
+show_car(certain_car, "Confident")
+```
+
+![Regression: how many miles per gallon?](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/decoder_readout/plot-04.png)
+
+Heavy American cars with eight cylinders pull the prediction down, away from the mean. The rows that pull up have a high mpg but almost no weight, and they look nothing like the test car.
+
+```python
+show_car(uncertain_car, "Uncertain")
+```
+
+![Regression: how many miles per gallon?](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/decoder_readout/plot-05.png)
+
+The direction flips. Small, economical cars, several of them diesels, pull this one up. Few training cars reach such a high mpg, so the prediction depends on a handful of rows.
+
+## Check: remove the rows and predict again
+
+If the scores are right, a prediction should fall when we remove the rows that pull it up, and rise when we remove the rows that pull it down. We test this on 25 random test rows per task. As a control, we remove five random rows that pull in the same direction.
+
+This cell fits TabPFN 200 times and takes a few minutes on a GPU.
+
+```python
+def remove_rows(model, predict, X, y, X_test, scores, base, seed=0):
+    rng, changes = np.random.default_rng(seed), []
+    for q in rng.choice(len(X_test), 25, replace=False):
+        order = np.argsort(-scores[q])
+        for pull, sign, strongest in [("up", 1, order[:5]), ("down", -1, order[-5:])]:
+            others = np.setdiff1d(np.flatnonzero(sign * scores[q] > 0), strongest)
+            for kind, rows in [("strongest", strongest), ("random", rng.choice(others, 5, replace=False))]:
+                model.fit(X.drop(X.index[rows]), y.drop(y.index[rows]))
+                changes.append((pull, kind, predict(model, X_test.iloc[[q]]) - base[q]))
+    return pd.DataFrame(changes, columns=["pull", "kind", "change"])
+
+
+heart_changes = remove_rows(
+    clf, lambda m, x: m.predict_proba(x)[0, list(m.classes_).index("heart disease")],
+    X_train, y_train, X_test, heart_scores, p_disease,
 )
-clf.fit(X_train_array, y_train_array)
-probabilities = clf.predict_proba(X_test_array)
-```
-
-## Read the Decoder Votes
-
-*Recover one weight for every test-row/training-row pair.*
-
-For a given test row, all training-row weights are non-negative and sum to one. Adding the weights within each class gives that class's vote.
-
-```python
-weights, train_idx = get_decoder_readout(clf, X_test_array)
-X_train_aligned = X_train_array[train_idx]
-y_train_aligned = y_train_array[train_idx]
-votes, classes = class_vote(weights, y_train_aligned)
-```
-
-## One Prediction as a Table
-
-*Start with the most uncertain test row.*
-
-This row has a heart-disease vote closest to 50%. The table ranks the training rows by decoder weight. Its first rows had the strongest vote.
-
-```python
-focus_query = int(np.argmin(np.abs(votes[:, 1] - 0.5)))
-focus_summary = pd.DataFrame({
-    "true class": [CLASS_NAMES[y_test_array[focus_query]]],
-    "decoder prediction": [CLASS_NAMES[int(np.argmax(votes[focus_query]))]],
-    "no-disease vote": [votes[focus_query, 0]],
-    "heart-disease vote": [votes[focus_query, 1]],
-})
-for column in ("no-disease vote", "heart-disease vote"):
-    focus_summary[column] = focus_summary[column].map("{:.1%}".format)
-focus_summary
-```
-
-```console
-   true class decoder prediction no-disease vote heart-disease vote
-0  no disease      heart disease           48.5%              51.5%
-```
-
-```python
-readout_table = X_train.iloc[train_idx].copy().reset_index()
-readout_table = readout_table.rename(columns={readout_table.columns[0]: "source row"})
-readout_table.insert(1, "class", [CLASS_NAMES[label] for label in y_train_aligned])
-readout_table.insert(2, "decoder weight", weights[focus_query])
-readout_table = readout_table.sort_values("decoder weight", ascending=False)
-
-top10 = readout_table.head(10).copy()
-top10["decoder weight"] = top10["decoder weight"].map("{:.3%}".format)
-top10
-```
-
-```console
-     source row          class decoder weight   Age  Sex  Chest pain  \
-183         160  heart disease         2.121%  38.0  1.0         1.0
-90          264  heart disease         1.777%  48.0  1.0         2.0
-190          87     no disease         1.697%  59.0  1.0         1.0
-178         210  heart disease         1.667%  59.0  1.0         1.0
-3           205     no disease         1.651%  52.0  1.0         1.0
-109         207     no disease         1.492%  58.0  1.0         3.0
-85           10     no disease         1.483%  59.0  1.0         4.0
-79           64     no disease         1.479%  63.0  1.0         1.0
-121         229     no disease         1.458%  52.0  1.0         1.0
-18          218     no disease         1.446%  54.0  1.0         3.0
-
-     Resting BP  Cholesterol  High fasting sugar  Resting ECG  Max heart rate  \
-183       120.0        231.0                 0.0          0.0           182.0
-90        110.0        229.0                 0.0          0.0           168.0
-190       178.0        270.0                 0.0          2.0           145.0
-178       170.0        288.0                 0.0          2.0           159.0
-3         152.0        298.0                 1.0          0.0           178.0
-109       105.0        240.0                 0.0          2.0           154.0
-85        135.0        234.0                 0.0          0.0           161.0
-79        145.0        233.0                 1.0          2.0           150.0
-121       118.0        186.0                 0.0          2.0           190.0
-18        120.0        258.0                 0.0          2.0           147.0
-
-     Exercise angina  ST depression  ST slope  Blocked vessels  Thallium scan
-183              1.0            3.8       2.0              0.0            7.0
-90               0.0            1.0       3.0              0.0            7.0
-190              0.0            4.2       3.0              0.0            7.0
-178              0.0            0.2       2.0              0.0            7.0
-3                0.0            1.2       2.0              0.0            7.0
-109              1.0            0.6       2.0              0.0            7.0
-85               0.0            0.5       2.0              0.0            7.0
-79               0.0            2.3       3.0              0.0            6.0
-121              0.0            0.0       2.0              0.0            6.0
-18               0.0            0.4       2.0              0.0            7.0
-```
-
-The first row has the largest single weight. The prediction still uses all 200 training rows, not just the ten shown here.
-
-```python
-top = readout_table.head(12).sort_values("decoder weight")
-colors = top["class"].map(dict(zip(CLASS_NAMES, CLASS_COLORS)))
-labels = top.apply(lambda row: f"row {row['source row']} · {row['class']}", axis=1)
-
-fig, ax = plt.subplots(figsize=(9, 5.5))
-ax.barh(labels, top["decoder weight"], color=colors)
-ax.set(
-    title="The 12 strongest training-row votes",
-    xlabel="Decoder weight",
-    ylabel="",
+car_changes = remove_rows(
+    reg, lambda m, x: m.predict(x)[0], C_train, mpg_train, C_test, car_scores, mpg_pred,
 )
-ax.xaxis.set_major_formatter(lambda x, _: f"{x:.1%}")
-ax.grid(axis="y", visible=False)
+```
+
+```python
+fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+groups = [("up", "strongest"), ("up", "random"), ("down", "strongest"), ("down", "random")]
+for ax, changes, title, fmt in [
+    (axes[0], heart_changes, "Heart: change in P(heart disease)", "{:+.2f}"),
+    (axes[1], car_changes, "Cars: change in predicted mpg", "{:+.2f}"),
+]:
+    for x, (pull, kind) in enumerate(groups):
+        change = changes.query("pull == @pull and kind == @kind")["change"]
+        color = "0.6" if kind == "random" else UP if pull == "up" else DOWN
+        ax.scatter(x + np.linspace(-0.18, 0.18, len(change)), change, s=26, color=color,
+                   alpha=0.75, edgecolor="white", lw=0.6)
+        ax.hlines(change.mean(), x - 0.3, x + 0.3, color="black", lw=2)
+        if kind == "strongest":
+            ax.text(x + 0.33, change.mean(), fmt.format(change.mean()), va="center", fontsize=9)
+    ax.axhline(0, color="0.6", lw=0.8, zorder=0)
+    ax.set_xticks(range(4), [f"5 {kind}\nthat pull {pull}" for pull, kind in groups], fontsize=8.5)
+    ax.set_xlim(-0.5, 3.85)
+    ax.set_title(title, fontsize=11, loc="left")
+    ax.spines[["top", "right"]].set_visible(False)
 plt.tight_layout()
 plt.show()
 ```
 
-![One Prediction as a Table](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/decoder_readout/plot-02.png)
+![Check: remove the rows and predict again](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/decoder_readout/plot-06.png)
 
-## One Prediction in Raw Feature Space
+Each dot is one test row and the black line is the mean. Removing the strongest rows moves most predictions in the expected direction, while removing random rows changes little. The result is cleaner for patients than for cars, where the score is an approximation and a few predictions barely move or go slightly the other way.
 
-*Place the test row and its strongest voters on a 2D map of the original columns.*
+## Takeaways
 
-The star is the test row. A line joins it to each of its 20 strongest training rows. Thicker lines mean larger weights. Blue and orange mark the training class.
-
-```python
-fig = plot_decoder_readout(
-    weights,
-    [focus_query],
-    X_train_aligned,
-    X_test_array,
-    y_train_aligned,
-    CLASS_NAMES,
-    y_test=y_test_array,
-    colors=CLASS_COLORS,
-    query_titles=["most uncertain test row"],
-    title="Decoder readout in raw feature space",
-)
-plt.show()
-```
-
-![One Prediction in Raw Feature Space](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/decoder_readout/plot-03.png)
-
-## The Same Prediction in Embedding Space
-
-TabPFN turns each row into a learned embedding before the decoder acts. This view projects those embeddings to 2D. It often places the strongest voters closer to the star and separates the two classes more clearly.
-
-```python
-train_embeddings = clf.get_embeddings(X_test_array, data_source="train").mean(axis=0)[train_idx]
-test_embeddings = clf.get_embeddings(X_test_array, data_source="test").mean(axis=0)
-
-fig = plot_decoder_readout(
-    weights,
-    [focus_query],
-    X_train_aligned,
-    X_test_array,
-    y_train_aligned,
-    CLASS_NAMES,
-    y_test=y_test_array,
-    embeddings=(train_embeddings, test_embeddings),
-    colors=CLASS_COLORS,
-    query_titles=["most uncertain test row"],
-    title="Decoder readout in embedding space",
-)
-plt.show()
-```
-
-![The Same Prediction in Embedding Space](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/decoder_readout/plot-04.png)
-
-The raw and embedding plots show exactly the same decoder weights. Only the map changes. UMAP compresses many dimensions into two, so distances in either picture are useful summaries, not exact model distances.
-
-## Four Predictions Together
-
-*Compare confident and uncertain votes in one view.*
-
-We choose the lowest heart-disease predicted probability, the two observations nearest the 50% predicted probability from either side, and the largest predicted probability.
-
-```python
-def pick_queries(p_heart):
-    order = np.argsort(p_heart)
-    split = np.clip(np.searchsorted(p_heart[order], 0.5), 1, len(order) - 1)
-    return [order[0], order[split - 1], order[split], order[-1]]
-
-queries = pick_queries(votes[:, 1])
-query_titles = [
-    "confident no disease",
-    "uncertain · leans no disease",
-    "uncertain · leans heart disease",
-    "confident heart disease",
-]
-
-pd.DataFrame({
-    "test position": queries,
-    "case": query_titles,
-    "true class": [CLASS_NAMES[y_test_array[q]] for q in queries],
-    "heart-disease vote": [f"{v:.1%}" for v in votes[queries, 1]],
-})
-```
-
-```console
-   test position                             case     true class  \
-0             52             confident no disease     no disease
-1             46     uncertain · leans no disease     no disease
-2             59  uncertain · leans heart disease     no disease
-3             44          confident heart disease  heart disease
-
-  heart-disease vote
-0               0.9%
-1              47.5%
-2              51.5%
-3              99.6%
-```
-
-### Combined raw-feature view
-
-The original feature map can mix rows from the two classes. Strong decoder links may cross large parts of this 2D view.
-
-```python
-fig = plot_decoder_readout(
-    weights,
-    queries,
-    X_train_aligned,
-    X_test_array,
-    y_train_aligned,
-    CLASS_NAMES,
-    y_test=y_test_array,
-    colors=CLASS_COLORS,
-    query_titles=query_titles,
-    title="Four decoder readouts in raw feature space",
-)
-plt.show()
-```
-
-![Combined raw-feature view](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/decoder_readout/plot-05.png)
-
-### Combined embedding view
-
-In the learned map, the same links tend to stay within clearer class regions. This is the space that best reveals what the decoder keys on.
-
-```python
-fig = plot_decoder_readout(
-    weights,
-    queries,
-    X_train_aligned,
-    X_test_array,
-    y_train_aligned,
-    CLASS_NAMES,
-    y_test=y_test_array,
-    embeddings=(train_embeddings, test_embeddings),
-    colors=CLASS_COLORS,
-    query_titles=query_titles,
-    title="Four decoder readouts in embedding space",
-)
-plt.show()
-```
-
-![Combined embedding view](https://raw.githubusercontent.com/PriorLabs/tabpfn-cookbook/main/visuals/decoder_readout/plot-06.png)
-
-## What to Keep
-
-- A decoder weight says how much one training row voted for one test row.
-- Summing weights by class gives the class vote.
-- The table is exact; the 2D maps are visual summaries.
-- Raw space shows observations in the raw feature space. Embedding space is closer to the model's own view.
-
-The decoder readout is most useful for finding influential examples, checking whether a prediction rests on one row or many, and spotting surprising voters worth a closer look.
-
-Further reading: [decoder readout example](https://github.com/PriorLabs/tabpfn-extensions/blob/main/examples/interpretability/decoder_readout_example.py) and [interpretability helpers](https://github.com/PriorLabs/tabpfn-extensions/tree/main/src/tabpfn_extensions/interpretability).
+- `get_attention_readout` gives one weight per training row, for `TabPFNClassifier` and `TabPFNRegressor`.
+- The direction comes from the label in classification, and from the side of the training mean in regression.
+- Look at the full rows, then remove them and predict again before you draw a conclusion.
