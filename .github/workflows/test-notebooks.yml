@@ -1,0 +1,230 @@
+name: Test Notebooks
+
+# Runs notebooks with `scripts/rerun_notebooks.py --check`: each one in a fresh
+# environment built from its own `pip install` lines, so it gets the latest PyPI
+# releases, as on Colab. The full set includes TabPFN's demo notebook from
+# TabPFN main, the copy its README's Colab badge opens.
+#
+# - Pull requests: the notebooks the PR adds or changes. A change to the runner
+#   also runs quickstart. Fork PRs get no secrets, so the job is skipped there.
+# - Daily: the full set when a first-party package has a PyPI release that has
+#   not passed here yet, and on the 1st and 15th of each month regardless.
+# - Manual: the full set, or the slugs given.
+#
+# Needs the repository secrets HF_TOKEN and TABPFN_TOKEN.
+
+on:
+  pull_request:
+    paths:
+      - "**.ipynb"
+      - "scripts/rerun_notebooks.py"
+      - "scripts/_execute_notebook.py"
+      - "scripts/colab_shim/**"
+      - ".github/workflows/test-notebooks.yml"
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      slugs:
+        description: "Space-separated notebook slugs to run (empty: the full set)."
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-notebooks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    name: Select notebooks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      args: ${{ steps.plan.outputs.args }}
+      versions: ${{ steps.plan.outputs.versions }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          persist-credentials: false
+
+      - name: Check secrets
+        # Fork PRs get no secrets; their notebook job is skipped below.
+        if: >-
+          github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          TABPFN_TOKEN: ${{ secrets.TABPFN_TOKEN }}
+        run: |
+          missing=""
+          [ -n "$HF_TOKEN" ] || missing="$missing HF_TOKEN"
+          [ -n "$TABPFN_TOKEN" ] || missing="$missing TABPFN_TOKEN"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secrets:$missing"
+            exit 1
+          fi
+
+      - name: Restore the PyPI versions of the last green run
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .pypi-versions
+          key: first-party-pypi-none
+          restore-keys: first-party-pypi-
+
+      - name: Plan
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SLUGS: ${{ inputs.slugs }}
+        run: |
+          set -euof pipefail
+          shopt -s inherit_errexit
+          # Long trainings, not tested here.
+          skip=(pretrain_nanotabpfn pretrain_nanotabpfn_teaching)
+          full_set=(--all --path .external/TabPFN_Demo_Local.ipynb)
+          for slug in "${skip[@]}"; do full_set+=(--skip "$slug"); done
+          args=()
+          case "$EVENT" in
+            pull_request)
+              while IFS= read -r path; do
+                [[ -z "$path" || " ${skip[*]} " == *" $(basename "$path" .ipynb) "* ]] && continue
+                args+=(--path "$path")
+              done < <(git diff --name-only --diff-filter=AMR "$BASE_SHA"...HEAD -- '*.ipynb')
+              if ! git diff --quiet "$BASE_SHA"...HEAD -- scripts/rerun_notebooks.py \
+                  scripts/_execute_notebook.py scripts/colab_shim .github/workflows/test-notebooks.yml; then
+                args+=(--slug quickstart)
+              fi
+              ;;
+            workflow_dispatch)
+              if [ -n "$SLUGS" ]; then
+                for slug in $SLUGS; do args+=(--slug "$slug"); done
+              else
+                args=("${full_set[@]}")
+              fi
+              ;;
+            schedule)
+              versions=$(for pkg in tabpfn tabpfn-client tabpfn-extensions tabpfn-time-series; do
+                curl -fsS --retry 3 "https://pypi.org/pypi/$pkg/json" | jq -r --arg p "$pkg" '"\($p)==\(.info.version)"'
+              done)
+              echo "PyPI now:"; echo "$versions"
+              echo "Last green run:"; cat .pypi-versions/versions.txt 2>/dev/null || echo "<none>"
+              {
+                echo "versions<<EOF"; echo "$versions"; echo "EOF"
+              } >> "$GITHUB_OUTPUT"
+              if [ "$versions" != "$(cat .pypi-versions/versions.txt 2>/dev/null)" ] \
+                  || [ "$(date -u +%d)" = 01 ] || [ "$(date -u +%d)" = 15 ]; then
+                args=("${full_set[@]}")
+              fi
+              ;;
+          esac
+          echo "Runner arguments: ${args[*]:-<none, nothing to run>}"
+          {
+            echo "args<<EOF"
+            if [ ${#args[@]} -gt 0 ]; then printf '%s\n' "${args[@]}"; fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  notebooks:
+    name: Run notebooks
+    needs: plan
+    # Fork PRs get no secrets, so they cannot run these notebooks.
+    if: >-
+      needs.plan.outputs.args != '' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-22.04-4core-gpu
+    timeout-minutes: 120
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      TABPFN_TOKEN: ${{ secrets.TABPFN_TOKEN }}
+      TABPFN_DEMO_BACKEND: local
+      HF_HUB_DISABLE_XET: "1"
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Download TabPFN's demo notebook
+        if: contains(needs.plan.outputs.args, '.external/')
+        run: |
+          mkdir -p .external
+          curl -fsS --retry 3 -o .external/TabPFN_Demo_Local.ipynb \
+            https://raw.githubusercontent.com/PriorLabs/TabPFN/main/examples/notebooks/TabPFN_Demo_Local.ipynb
+
+      - name: Run notebooks
+        env:
+          PLAN_ARGS: ${{ needs.plan.outputs.args }}
+        run: |
+          readarray -t args <<< "$PLAN_ARGS"
+          uv run python scripts/rerun_notebooks.py --check --keep-going --timeout 900 "${args[@]}"
+
+      - name: Upload partially executed notebooks
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failed-notebooks
+          path: .rerun/*.failed.ipynb
+          if-no-files-found: ignore
+          retention-days: 14
+
+  record-versions:
+    name: Record the PyPI versions that passed
+    needs: [plan, notebooks]
+    if: github.event_name == 'schedule' && needs.notebooks.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          VERSIONS: ${{ needs.plan.outputs.versions }}
+        run: mkdir -p .pypi-versions && printf '%s\n' "$VERSIONS" > .pypi-versions/versions.txt
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .pypi-versions
+          key: first-party-pypi-${{ github.run_id }}
+
+  report:
+    name: Report failure
+    needs: [plan, notebooks]
+    if: >-
+      always() && github.event_name != 'pull_request' &&
+      (contains(fromJSON('["failure", "cancelled"]'), needs.plan.result) ||
+       contains(fromJSON('["failure", "cancelled"]'), needs.notebooks.result))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the tracking issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const title = "Notebook test run failed";
+            const label = "nightly-failure";
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = `${context.eventName} run failed: ${runUrl}`;
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              ...context.repo, state: "open", labels: label,
+            });
+            const existing = issues.find((issue) => issue.title === title);
+            if (existing) {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: existing.number, body });
+              return;
+            }
+            try {
+              await github.rest.issues.createLabel({ ...context.repo, name: label, color: "b60205" });
+            } catch (error) {
+              if (error.status !== 422) throw error;  // 422: the label exists
+            }
+            await github.rest.issues.create({ ...context.repo, title, body, labels: [label] });

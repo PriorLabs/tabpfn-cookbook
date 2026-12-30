@@ -6,7 +6,8 @@ Each notebook runs in its own ephemeral ``uv run`` environment built from the
 Colab user gets. Cells that only run ``pip install`` are skipped during
 execution (their packages are already installed) and their outputs cleared.
 The notebook is rewritten in place with fresh outputs, then converted to MDX
-unless ``--no-convert`` is given.
+unless ``--no-convert`` is given. ``--check`` runs the notebooks without
+rewriting or converting them, as CI does.
 
 Notebooks read the API token through ``google.colab.userdata``. Outside Colab
 that module does not exist, so ``scripts/colab_shim`` is put on ``PYTHONPATH``
@@ -23,6 +24,7 @@ Examples::
     uv run python scripts/rerun_notebooks.py                 # model-dependent set
     uv run python scripts/rerun_notebooks.py --slug quickstart
     uv run python scripts/rerun_notebooks.py --all --skip pretrain_nanotabpfn
+    uv run python scripts/rerun_notebooks.py --check --path ../TabPFN/examples/notebooks/TabPFN_Demo_Local.ipynb
 """
 
 from __future__ import annotations
@@ -76,11 +78,13 @@ def parse_args() -> argparse.Namespace:
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--slug", action="append", help="Notebook slug to run (repeatable).")
     selection.add_argument("--all", action="store_true", help="Run every notebook under notebooks/.")
+    parser.add_argument("--path", action="append", type=Path, default=[], help="Notebook file to run as well, e.g. one from another repo (repeatable).")
     parser.add_argument("--skip", action="append", default=[], help="Slug to leave out (repeatable).")
     parser.add_argument("--python", default="3.12", help="Python version for the ephemeral env (default: 3.12, Colab's).")
     parser.add_argument("--with", dest="extra_with", action="append", default=[], help="Extra package spec for every env (repeatable).")
     parser.add_argument("--timeout", type=int, default=3600, help="Per-cell timeout in seconds (default: 3600).")
     parser.add_argument("--no-convert", action="store_true", help="Do not run convert_to_markdown.py afterwards.")
+    parser.add_argument("--check", action="store_true", help="Execute without rewriting or converting the notebooks.")
     parser.add_argument("--keep-going", action="store_true", help="Continue with the next notebook after a failure.")
     parser.add_argument("--dry-run", action="store_true", help="Print the commands without executing anything.")
     return parser.parse_args()
@@ -151,6 +155,8 @@ def build_command(notebook_path: Path, args: argparse.Namespace) -> list[str]:
     for index in pip_only_cell_indices(notebook_path):
         command += ["--skip-cell", str(index)]
     command += ["--failed-copy", str(WORK_DIR / f"{notebook_path.stem}.failed.ipynb")]
+    if args.check:
+        command.append("--check")
     return command
 
 
@@ -171,13 +177,13 @@ def run_notebook(notebook_path: Path, args: argparse.Namespace) -> bool:
     if args.dry_run:
         return True
     started = time.monotonic()
-    result = subprocess.run(command, cwd=NOTEBOOKS_DIR, env=kernel_environment())
+    result = subprocess.run(command, cwd=notebook_path.parent, env=kernel_environment())
     elapsed = time.monotonic() - started
     if result.returncode != 0:
         print(f"    FAILED after {elapsed:.0f}s (exit {result.returncode})", file=sys.stderr)
         return False
     print(f"    done in {elapsed:.0f}s")
-    if not args.no_convert:
+    if not (args.no_convert or args.check):
         convert = ["uv", "run", "python", str(SCRIPTS_DIR / "convert_to_markdown.py"), "--slug", notebook_path.stem]
         if subprocess.run(convert, cwd=ROOT).returncode != 0:
             print("    convert_to_markdown.py failed", file=sys.stderr)
@@ -201,13 +207,18 @@ def main() -> int:
             for slug in args.slug
             for path in discover_slug_paths(NOTEBOOKS_DIR, extension=".ipynb", slug=slug, label="notebook")
         ]
+    elif args.path:
+        paths = []
     else:
         paths = [
             path
             for path in discover_slug_paths(NOTEBOOKS_DIR, extension=".ipynb", label="notebook")
             if path.stem not in COMPARISON_SLUGS and installs_model_package(path)
         ]
-    paths = [path for path in paths if path.stem not in set(args.skip)]
+    paths = [path for path in [*paths, *(path.resolve() for path in args.path)] if path.stem not in set(args.skip)]
+    if args.check and not paths:
+        print("No notebooks selected; a check that runs nothing does not pass.", file=sys.stderr)
+        return 1
     missing = [path.name for path in paths if not path.exists()]
     if missing:
         print(f"Missing notebooks: {', '.join(missing)}", file=sys.stderr)
@@ -226,7 +237,11 @@ def main() -> int:
         print(f"Failed: {', '.join(failures)}", file=sys.stderr)
         print(f"Partially executed copies are under {WORK_DIR.relative_to(ROOT)}/", file=sys.stderr)
         return 1
-    if not args.dry_run:
+    if args.dry_run:
+        return 0
+    if args.check:
+        print(f"Executed {len(paths)} notebook(s) without errors.")
+    else:
         print(f"Re-executed {len(paths)} notebook(s). Review the diff, then run: uv run python scripts/validate.py --all")
     return 0
 

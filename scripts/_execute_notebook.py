@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Execute one notebook in place. Runs inside the env that rerun_notebooks.py builds.
+"""Execute one notebook. Runs inside the env that rerun_notebooks.py builds.
 
 Only ``nbclient`` and ``nbformat`` are imported here, so this script must run
 with the notebook's own packages installed; ``rerun_notebooks.py`` takes care
 of that. Cells passed via ``--skip-cell`` are not executed and lose their
 outputs. Notebook-level metadata is kept exactly as it was so the diff is
-limited to cell outputs and execution counts.
+limited to cell outputs and execution counts. With ``--check`` the notebook
+is executed but not rewritten.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timeout", type=int, default=3600, help="Per-cell timeout in seconds.")
     parser.add_argument("--skip-cell", type=int, action="append", default=[], help="Cell index to skip (repeatable).")
     parser.add_argument("--failed-copy", type=Path, help="Where to write the partially executed notebook on failure.")
+    parser.add_argument("--check", action="store_true", help="Do not rewrite the notebook after a successful run.")
     return parser.parse_args()
 
 
@@ -150,7 +152,8 @@ def main() -> int:
         print(str(failure), file=sys.stderr)
         return 1
 
-    write_notebook(args.notebook, notebook, indent)
+    if not args.check:
+        write_notebook(args.notebook, notebook, indent)
     return 0
 
 
